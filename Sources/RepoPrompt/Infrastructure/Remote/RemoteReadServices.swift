@@ -240,20 +240,48 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         }
 
         let transcriptRevision: UInt64? = if let liveSnapshot {
-            revisionTracker?.observeLive(sessionID: sessionID, live: liveSnapshot)
+            await revisionTracker?.observeLiveAsync(sessionID: sessionID, live: liveSnapshot)
         } else if let persistedSavedAt {
-            revisionTracker?.observePersisted(sessionID: sessionID, savedAt: persistedSavedAt, fingerprint: .persisted(transcript: transcript))
+            await revisionTracker?.observePersistedAsync(
+                sessionID: sessionID,
+                savedAt: persistedSavedAt,
+                transcript: transcript
+            )
         } else {
             nil
         }
-        let page = Self.page(
-            sessionID: sessionID,
-            rows: Self.transcriptRows(transcript: transcript, includeDetails: includeDetails, liveToolResults: liveToolResults),
-            paging: paging,
-            limit: boundedLimit,
-            transcriptRevision: transcriptRevision,
-            chatConfiguration: chatConfiguration
-        )
+        try Task.checkCancellation()
+        guard AgentSessionRuntimeStore.shared.deletionStatus(sessionID) == .live else {
+            throw RemoteReadServiceError.sessionNotFound
+        }
+
+        let capturedTranscript = transcript
+        let capturedLiveToolResults = liveToolResults
+        let capturedChatConfiguration = chatConfiguration
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return Self.page(
+                sessionID: sessionID,
+                rows: Self.transcriptRows(
+                    transcript: capturedTranscript,
+                    includeDetails: includeDetails,
+                    liveToolResults: capturedLiveToolResults
+                ),
+                paging: paging,
+                limit: boundedLimit,
+                transcriptRevision: transcriptRevision,
+                chatConfiguration: capturedChatConfiguration
+            )
+        }
+        let page = try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        try Task.checkCancellation()
+        guard AgentSessionRuntimeStore.shared.deletionStatus(sessionID) == .live else {
+            throw RemoteReadServiceError.sessionNotFound
+        }
         if case .exactItem = paging, page.items.isEmpty {
             throw RemoteReadServiceError.transcriptItemNotFound
         }
@@ -646,7 +674,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         return Self.historyPage(entries: entries + liveEntries + detachedLiveEntries, request: request)
     }
 
-    static func historyPage(entries: [RemoteHistoryEntry], request: RemoteHistoryRPCRequest) -> RemoteHistoryPage {
+    nonisolated static func historyPage(entries: [RemoteHistoryEntry], request: RemoteHistoryRPCRequest) -> RemoteHistoryPage {
         let limit = min(max(request.limit, 1), 100)
         let query = request.query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var deduplicated: [UUID: RemoteHistoryEntry] = [:]
@@ -672,11 +700,11 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         )
     }
 
-    private static func historyCursor(for entry: RemoteHistoryEntry) -> RemoteHistoryCursor {
+    private nonisolated static func historyCursor(for entry: RemoteHistoryEntry) -> RemoteHistoryCursor {
         RemoteHistoryCursor(lastActivityAt: entry.lastActivityAt, sessionID: entry.id)
     }
 
-    static func page(
+    nonisolated static func page(
         sessionID: UUID,
         allItems: [RemoteTranscriptItem],
         paging: RemoteTranscriptPageRequest,
@@ -699,7 +727,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         let render: () -> RemoteTranscriptItem
     }
 
-    private static func page(
+    private nonisolated static func page(
         sessionID: UUID,
         rows: [TranscriptRow],
         paging: RemoteTranscriptPageRequest,
@@ -757,89 +785,115 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         }
     }
 
-    static func project(transcript: AgentTranscript, includeDetails: Bool) -> [RemoteTranscriptItem] {
+    nonisolated static func project(transcript: AgentTranscript, includeDetails: Bool) -> [RemoteTranscriptItem] {
         transcriptRows(transcript: transcript, includeDetails: includeDetails).map { $0.render() }
     }
 
-    private static func transcriptRows(
+    nonisolated static func projectTurn(
+        _ turn: AgentTranscriptTurn,
+        includeDetails: Bool,
+        liveToolResults: [UUID: String] = [:]
+    ) -> [RemoteTranscriptItem] {
+        var rows: [TranscriptRow] = []
+        appendTranscriptRows(for: turn, includeDetails: includeDetails, liveToolResults: liveToolResults, into: &rows)
+        if rows.count > 1 {
+            rows.sort { $0.cursor < $1.cursor }
+        }
+        return rows.map { $0.render() }
+    }
+
+    private nonisolated static func transcriptRows(
         transcript: AgentTranscript, includeDetails: Bool, liveToolResults: [UUID: String] = [:]
     ) -> [TranscriptRow] {
         var rows: [TranscriptRow] = []
+        rows.reserveCapacity(transcript.turns.count * 2)
         for turn in transcript.turns {
-            let turnID = turn.id
-            let summaryOnly = turn.retentionTier != .full
-            if let request = turn.request {
-                let cursor = RemoteTranscriptCursor(
-                    sequenceIndex: request.sequenceIndex, timestamp: request.timestamp, itemID: request.id
-                )
-                rows.append(TranscriptRow(cursor: cursor) {
-                    let displayText = AgentMCPResidentTaskEnvelope.displayText(
-                        request.text, origin: request.userInputOrigin, attribution: request.crossSessionAttribution
-                    )
-                    return RemoteTranscriptItem(
-                        id: request.id,
-                        turnID: turnID,
-                        timestamp: request.timestamp,
-                        sequenceIndex: request.sequenceIndex,
-                        kind: .request,
-                        semanticKind: .userRequest,
-                        role: "user",
-                        text: sanitizeVisibleText(displayText),
-                        summaryOnly: summaryOnly,
-                        detailAvailable: false,
-                        attachments: projectAttachments(request.attachments)
-                    )
-                })
-            }
-
-            let activities = turn.allActivities
-            let conclusionActivityID = turn.conclusionActivityID
-            for activity in activities {
-                let cursor = RemoteTranscriptCursor(
-                    sequenceIndex: activity.sequenceIndex, timestamp: activity.timestamp, itemID: activity.id
-                )
-                rows.append(TranscriptRow(cursor: cursor) {
-                    projectActivity(
-                        activity, turnID: turnID, conclusionActivityID: conclusionActivityID,
-                        summaryOnly: summaryOnly, includeDetails: includeDetails,
-                        liveToolResult: liveToolResults[activity.id]
-                    )
-                })
-            }
-
-            if summaryOnly,
-               let summary = turn.summary,
-               let text = summary.conclusionText
-               ?? summary.compactConclusionText
-               ?? summary.middleSummaryText
-               ?? summary.requestText
-            {
-                let lastSequenceIndex = activities.map(\.sequenceIndex).max() ?? turn.request?.sequenceIndex ?? 0
-                let cursor = RemoteTranscriptCursor(
-                    sequenceIndex: lastSequenceIndex + 1,
-                    timestamp: turn.lastActivityAt ?? turn.startedAt,
-                    itemID: summary.middleSummaryItemID
-                )
-                rows.append(TranscriptRow(cursor: cursor) {
-                    RemoteTranscriptItem(
-                        id: cursor.itemID,
-                        turnID: turnID,
-                        timestamp: cursor.timestamp,
-                        sequenceIndex: cursor.sequenceIndex,
-                        kind: .summary,
-                        semanticKind: .summary,
-                        role: "summary",
-                        text: sanitizeVisibleText(text),
-                        summaryOnly: true,
-                        detailAvailable: false
-                    )
-                })
-            }
+            appendTranscriptRows(for: turn, includeDetails: includeDetails, liveToolResults: liveToolResults, into: &rows)
         }
-        return rows.sorted { $0.cursor < $1.cursor }
+        if rows.count > 1 {
+            rows.sort { $0.cursor < $1.cursor }
+        }
+        return rows
     }
 
-    private static func projectActivity(
+    private nonisolated static func appendTranscriptRows(
+        for turn: AgentTranscriptTurn,
+        includeDetails: Bool,
+        liveToolResults: [UUID: String],
+        into rows: inout [TranscriptRow]
+    ) {
+        let turnID = turn.id
+        let summaryOnly = turn.retentionTier != .full
+        if let request = turn.request {
+            let cursor = RemoteTranscriptCursor(
+                sequenceIndex: request.sequenceIndex, timestamp: request.timestamp, itemID: request.id
+            )
+            rows.append(TranscriptRow(cursor: cursor) {
+                let displayText = AgentMCPResidentTaskEnvelope.displayText(
+                    request.text, origin: request.userInputOrigin, attribution: request.crossSessionAttribution
+                )
+                return RemoteTranscriptItem(
+                    id: request.id,
+                    turnID: turnID,
+                    timestamp: request.timestamp,
+                    sequenceIndex: request.sequenceIndex,
+                    kind: .request,
+                    semanticKind: .userRequest,
+                    role: "user",
+                    text: sanitizeVisibleText(displayText),
+                    summaryOnly: summaryOnly,
+                    detailAvailable: false,
+                    attachments: projectAttachments(request.attachments)
+                )
+            })
+        }
+
+        let activities = turn.allActivities
+        let conclusionActivityID = turn.conclusionActivityID
+        for activity in activities {
+            let cursor = RemoteTranscriptCursor(
+                sequenceIndex: activity.sequenceIndex, timestamp: activity.timestamp, itemID: activity.id
+            )
+            rows.append(TranscriptRow(cursor: cursor) {
+                projectActivity(
+                    activity, turnID: turnID, conclusionActivityID: conclusionActivityID,
+                    summaryOnly: summaryOnly, includeDetails: includeDetails,
+                    liveToolResult: liveToolResults[activity.id]
+                )
+            })
+        }
+
+        if summaryOnly,
+           let summary = turn.summary,
+           let text = summary.conclusionText
+           ?? summary.compactConclusionText
+           ?? summary.middleSummaryText
+           ?? summary.requestText
+        {
+            let lastSequenceIndex = activities.map(\.sequenceIndex).max() ?? turn.request?.sequenceIndex ?? 0
+            let cursor = RemoteTranscriptCursor(
+                sequenceIndex: lastSequenceIndex + 1,
+                timestamp: turn.lastActivityAt ?? turn.startedAt,
+                itemID: summary.middleSummaryItemID
+            )
+            rows.append(TranscriptRow(cursor: cursor) {
+                RemoteTranscriptItem(
+                    id: cursor.itemID,
+                    turnID: turnID,
+                    timestamp: cursor.timestamp,
+                    sequenceIndex: cursor.sequenceIndex,
+                    kind: .summary,
+                    semanticKind: .summary,
+                    role: "summary",
+                    text: sanitizeVisibleText(text),
+                    summaryOnly: true,
+                    detailAvailable: false
+                )
+            })
+        }
+    }
+
+    private nonisolated static func projectActivity(
         _ activity: AgentTranscriptActivity,
         turnID: UUID,
         conclusionActivityID: UUID?,
@@ -847,23 +901,35 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         includeDetails: Bool,
         liveToolResult: String?
     ) -> RemoteTranscriptItem {
-        let questionExchange = activity.toolExecution.flatMap(recordedQuestionExchange(for:))
+        let normalizedToolName = activity.toolExecution.flatMap { normalizedToolCardName($0.toolName)?.lowercased() }
+        let questionExchange = activity.toolExecution.flatMap {
+            recordedQuestionExchange(for: $0, normalizedToolName: normalizedToolName)
+        }
         // Desktop cards also use the session's retained result after the live transcript compacts.
         let diff = activity.toolExecution.flatMap {
-            recordedDiff(for: $0, resultJSON: liveToolResult ?? $0.resultJSON, includeDetails: includeDetails)
+            recordedDiff(
+                for: $0,
+                normalizedToolName: normalizedToolName,
+                resultJSON: liveToolResult ?? $0.resultJSON,
+                includeDetails: includeDetails
+            )
         }
         let semanticKind: RemoteTranscriptSemanticKind = if questionExchange != nil {
             .question
         } else if diff != nil {
             .compactActivity
         } else {
-            semanticKind(for: activity, conclusionActivityID: conclusionActivityID)
+            semanticKind(
+                for: activity,
+                conclusionActivityID: conclusionActivityID,
+                normalizedToolName: normalizedToolName
+            )
         }
         let detail = includeDetails ? remoteDetail(for: activity, questionExchange: questionExchange, diffPreview: diff?.preview) : nil
         let visibleText: String? = if let questionExchange {
             recordedQuestionPreview(questionExchange)
         } else if let execution = activity.toolExecution,
-                  let summary = compactToolSummary(execution)
+                  let summary = compactToolSummary(execution, prenormalizedName: normalizedToolName)
         {
             sanitizeText(summary, characterLimit: 512)
         } else if let summary = activity.toolExecution?.summaryText,
@@ -897,9 +963,9 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         )
     }
 
-    private static func isAskUserTool(_ name: String?) -> Bool {
+    private nonisolated static func isAskUserTool(normalizedLowercasedName: String?) -> Bool {
         let legacyPrefix = "mcp__repoprompt__"
-        guard var normalized = normalizedToolCardName(name)?.lowercased() else { return false }
+        guard var normalized = normalizedLowercasedName else { return false }
         if normalized.hasPrefix(legacyPrefix) {
             normalized.removeFirst(legacyPrefix.count)
         }
@@ -909,9 +975,12 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         }
     }
 
-    private static func recordedQuestionExchange(for execution: AgentTranscriptToolExecution) -> RemoteRecordedQuestionExchange? {
+    private nonisolated static func recordedQuestionExchange(
+        for execution: AgentTranscriptToolExecution,
+        normalizedToolName: String?
+    ) -> RemoteRecordedQuestionExchange? {
         // Provider input can include secret fields. Only project the transcript's ask_user record.
-        guard isAskUserTool(execution.toolName),
+        guard isAskUserTool(normalizedLowercasedName: normalizedToolName),
               let resultJSON = execution.resultJSON,
               let exchange = AgentAskUserTranscriptExchange.decode(
                   argsJSON: execution.argsJSON, resultJSON: resultJSON
@@ -944,7 +1013,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         )
     }
 
-    private static func recordedQuestionPreview(_ exchange: RemoteRecordedQuestionExchange) -> String {
+    private nonisolated static func recordedQuestionPreview(_ exchange: RemoteRecordedQuestionExchange) -> String {
         switch exchange.outcome {
         case .skipped: return "Skipped"
         case .timedOut: return "Timed out"
@@ -959,7 +1028,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         }
     }
 
-    private static func recordedQuestionDetails(_ exchange: RemoteRecordedQuestionExchange) -> String {
+    private nonisolated static func recordedQuestionDetails(_ exchange: RemoteRecordedQuestionExchange) -> String {
         var sections = [exchange.title].compactMap(\.self)
         sections += exchange.questions.enumerated().map { index, question in
             let answer = if question.skipped {
@@ -977,13 +1046,16 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
     }
 
     private typealias RecordedDiff = (summary: RemoteTranscriptDiffSummary, preview: RemoteTranscriptDiffPreview?)
-    private static let diffPreviewFileLimit = 12
+    private nonisolated static let diffPreviewFileLimit = 12
 
-    private static func recordedDiff(
-        for execution: AgentTranscriptToolExecution, resultJSON: String?, includeDetails: Bool
+    private nonisolated static func recordedDiff(
+        for execution: AgentTranscriptToolExecution,
+        normalizedToolName: String?,
+        resultJSON: String?,
+        includeDetails: Bool
     ) -> RecordedDiff? {
         guard execution.status != .failed, execution.toolIsError != true,
-              let name = normalizedToolCardName(execution.toolName)?.lowercased().components(separatedBy: "__").last,
+              let name = normalizedToolName?.components(separatedBy: "__").last,
               name == "git" || name == "apply_edits",
               let resultJSON = sizeLimitedToolPayload(resultJSON)
         else { return nil }
@@ -1001,7 +1073,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         }
     }
 
-    private static func recordedEditDiff(
+    private nonisolated static func recordedEditDiff(
         for execution: AgentTranscriptToolExecution, resultJSON: String?, includeDetails: Bool
     ) -> RecordedDiff? {
         guard let edit = ToolJSON.decodeResult(ToolResultDTOs.EditSummary.self, from: resultJSON),
@@ -1018,7 +1090,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         return (summary, preview)
     }
 
-    private static func recordedGitDiff(
+    private nonisolated static func recordedGitDiff(
         _ result: ToolResultDTOs.GitToolReplyDTO, includeDetails: Bool
     ) -> RecordedDiff? {
         let repoDiffs = result.repos?.compactMap { repo in repo.diff.map { (repo.repoName, $0) } } ?? []
@@ -1049,12 +1121,12 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         return (summary, preview)
     }
 
-    private static func diffDisplayPath(_ path: String) -> String {
+    private nonisolated static func diffDisplayPath(_ path: String) -> String {
         let displayPath = path.hasPrefix("/") ? (path as NSString).lastPathComponent : path
         return sanitizeText(displayPath, characterLimit: 240)
     }
 
-    private static func boundedDiffPreview(
+    private nonisolated static func boundedDiffPreview(
         _ files: [RemoteTranscriptDiffPreview.File], isTruncated: Bool
     ) -> RemoteTranscriptDiffPreview {
         var remainingBytes = 12000
@@ -1080,8 +1152,18 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         return RemoteTranscriptDiffPreview(files: boundedFiles, isTruncated: isTruncated)
     }
 
-    static func compactToolSummary(_ execution: AgentTranscriptToolExecution) -> String? {
-        guard let name = normalizedToolCardName(execution.toolName)?.lowercased() else { return nil }
+    nonisolated static func compactToolSummary(_ execution: AgentTranscriptToolExecution) -> String? {
+        compactToolSummary(
+            execution,
+            prenormalizedName: normalizedToolCardName(execution.toolName)?.lowercased()
+        )
+    }
+
+    private nonisolated static func compactToolSummary(
+        _ execution: AgentTranscriptToolExecution,
+        prenormalizedName: String?
+    ) -> String? {
+        guard let name = prenormalizedName else { return nil }
         if name == "git" || name.hasSuffix("__git") {
             guard execution.summaryOnly else { return nil }
             let result = ToolJSON.structuredResultObject(from: boundedToolPayload(execution.resultJSON))
@@ -1151,19 +1233,19 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         return summary.isEmpty ? nil : summary
     }
 
-    private static let maxToolPayloadBytes = 65536
+    private nonisolated static let maxToolPayloadBytes = 65536
 
     /// Reject oversized JSON before decoding; clipping it would produce an invalid payload.
-    private static func sizeLimitedToolPayload(_ raw: String?) -> String? {
+    private nonisolated static func sizeLimitedToolPayload(_ raw: String?) -> String? {
         guard let raw, raw.utf8.prefix(maxToolPayloadBytes + 1).count <= maxToolPayloadBytes else { return nil }
         return raw
     }
 
-    private static func boundedToolPayload(_ raw: String?) -> String? {
+    private nonisolated static func boundedToolPayload(_ raw: String?) -> String? {
         sizeLimitedToolPayload(raw).map { sanitizeText($0, characterLimit: maxToolPayloadBytes) }
     }
 
-    private static func diffLineSummary(_ diffs: [String]) -> String? {
+    private nonisolated static func diffLineSummary(_ diffs: [String]) -> String? {
         var additions = 0
         var deletions = 0
         for diff in diffs {
@@ -1179,7 +1261,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         return "+\(additions) −\(deletions) lines"
     }
 
-    private static func projectAttachments(_ attachments: [AgentFileAttachment]) -> [RemoteTranscriptAttachment]? {
+    private nonisolated static func projectAttachments(_ attachments: [AgentFileAttachment]) -> [RemoteTranscriptAttachment]? {
         guard !attachments.isEmpty else { return nil }
         return attachments.prefix(RemoteAttachmentLimits.maxCount).map { attachment in
             let name = attachment.facts.fileName
@@ -1191,7 +1273,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         }
     }
 
-    private static func cursor(for item: RemoteTranscriptItem) -> RemoteTranscriptCursor {
+    nonisolated static func cursor(for item: RemoteTranscriptItem) -> RemoteTranscriptCursor {
         RemoteTranscriptCursor(
             sequenceIndex: item.sequenceIndex,
             timestamp: item.timestamp,
@@ -1199,9 +1281,10 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         )
     }
 
-    private static func semanticKind(
+    private nonisolated static func semanticKind(
         for activity: AgentTranscriptActivity,
-        conclusionActivityID: UUID?
+        conclusionActivityID: UUID?,
+        normalizedToolName: String?
     ) -> RemoteTranscriptSemanticKind {
         if activity.id == conclusionActivityID || activity.sealsAssistantBoundary {
             return .assistantAnswer
@@ -1218,9 +1301,8 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         {
             return .error
         }
-        let toolName = activity.toolExecution?.toolName
-        if isAskUserTool(toolName) { return .question }
-        switch toolName?.lowercased() {
+        if isAskUserTool(normalizedLowercasedName: normalizedToolName) { return .question }
+        switch activity.toolExecution?.toolName?.lowercased() {
         case "request_user_input":
             return .question
         case "request_permission", "request_permissions":
@@ -1232,7 +1314,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         }
     }
 
-    private static func hasDetail(for activity: AgentTranscriptActivity) -> Bool {
+    private nonisolated static func hasDetail(for activity: AgentTranscriptActivity) -> Bool {
         guard let execution = activity.toolExecution else {
             return activity.reasoning?.isEmpty == false
         }
@@ -1245,7 +1327,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
             || execution.summaryText != nil
     }
 
-    private static func remoteDetail(
+    private nonisolated static func remoteDetail(
         for activity: AgentTranscriptActivity,
         questionExchange: RemoteRecordedQuestionExchange?,
         diffPreview: RemoteTranscriptDiffPreview?
@@ -1272,7 +1354,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         )
     }
 
-    private static func renderDetail(_ detail: RemoteTranscriptDetail) -> String {
+    private nonisolated static func renderDetail(_ detail: RemoteTranscriptDetail) -> String {
         var sections: [String] = []
         if let args = detail.argumentsJSON, !args.isEmpty {
             sections.append("Arguments:\n\(args)")
@@ -1300,18 +1382,61 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         return rendered.count > 16000 ? String(rendered.prefix(16000)) + "\n…" : rendered
     }
 
-    private static func sanitizeVisibleText(_ raw: String) -> String {
+    private nonisolated static let secretFieldRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)("(?:api[_-]?key|token|password|secret|authorization)"\s*:\s*")([^"]*)(")"#
+    )
+
+    private nonisolated static let bearerTokenRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)Bearer\s+[A-Za-z0-9._~+/=-]+"#
+    )
+
+    private nonisolated static func sanitizeVisibleText(_ raw: String) -> String {
         sanitizeText(raw, characterLimit: 32000)
     }
 
-    private static func sanitizeDetailText(_ raw: String) -> String {
+    private nonisolated static func sanitizeDetailText(_ raw: String) -> String {
         sanitizeText(raw, characterLimit: 8000)
     }
 
-    private static func sanitizeText(_ raw: String, characterLimit: Int) -> String {
+    private nonisolated static func containsJSONSecretCandidate(_ text: String) -> Bool {
+        var hasQuote = false
+        var hasColon = false
+        for byte in text.utf8 {
+            if byte == UInt8(ascii: "\"") {
+                hasQuote = true
+                if hasColon { return true }
+            } else if byte == UInt8(ascii: ":") {
+                hasColon = true
+                if hasQuote { return true }
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func containsASCIIFoldedBearer(_ text: String) -> Bool {
+        // Matches ASCII case-insensitive "bearer" (b, e, a, r have no non-ASCII Unicode case foldings).
+        var matched = 0
+        for byte in text.utf8 {
+            let lowered = (byte >= 65 && byte <= 90) ? (byte + 32) : byte
+            switch matched {
+            case 0: matched = (lowered == 98) ? 1 : 0 // b
+            case 1: matched = (lowered == 101) ? 2 : (lowered == 98 ? 1 : 0) // e
+            case 2: matched = (lowered == 97) ? 3 : (lowered == 98 ? 1 : 0) // a
+            case 3: matched = (lowered == 114) ? 4 : (lowered == 98 ? 1 : 0) // r
+            case 4: matched = (lowered == 101) ? 5 : (lowered == 98 ? 1 : 0) // e
+            case 5:
+                if lowered == 114 { return true } // r
+                matched = (lowered == 98) ? 1 : 0
+            default:
+                matched = 0
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func sanitizeText(_ raw: String, characterLimit: Int) -> String {
         var text = raw
-        let secretPattern = #"(?i)("(?:api[_-]?key|token|password|secret|authorization)"\s*:\s*")([^"]*)(")"#
-        if let regex = try? NSRegularExpression(pattern: secretPattern) {
+        if let regex = secretFieldRegex, containsJSONSecretCandidate(text) {
             let range = NSRange(text.startIndex..., in: text)
             text = regex.stringByReplacingMatches(
                 in: text,
@@ -1319,12 +1444,15 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                 withTemplate: "$1[REDACTED]$3"
             )
         }
-        text = text.replacingOccurrences(
-            of: #"(?i)Bearer\s+[A-Za-z0-9._~+/=-]+"#,
-            with: "Bearer [REDACTED]",
-            options: .regularExpression
-        )
-        if text.count > characterLimit {
+        if let regex = bearerTokenRegex, containsASCIIFoldedBearer(text) {
+            let range = NSRange(text.startIndex..., in: text)
+            text = regex.stringByReplacingMatches(
+                in: text,
+                range: range,
+                withTemplate: "Bearer [REDACTED]"
+            )
+        }
+        if text.utf8.count > characterLimit, text.count > characterLimit {
             text = String(text.prefix(characterLimit)) + "\n…"
         }
         return text

@@ -999,11 +999,47 @@ final class RemoteGatewayController: NSObject {
             return
         }
 
+        let desktopInstanceID = pairingManager.desktopInstanceID
+        let coalescedEvents: [RemoteEvent]
+        if previous.sessions.count + current.sessions.count >= 32 {
+            coalescedEvents = await Task.detached(priority: .userInitiated) {
+                Self.diffSnapshotEvents(
+                    previous: previous,
+                    current: current,
+                    desktopInstanceID: desktopInstanceID
+                )
+            }.value
+            guard generation == irohGeneration, !Task.isCancelled else { return }
+        } else {
+            coalescedEvents = Self.diffSnapshotEvents(
+                previous: previous,
+                current: current,
+                desktopInstanceID: desktopInstanceID
+            )
+        }
+
+        for event in coalescedEvents {
+            guard generation == irohGeneration, !Task.isCancelled else { return }
+            _ = await publish(event)
+        }
+
+        guard generation == irohGeneration, !Task.isCancelled else { return }
+        lastPublishedSnapshot = current
+        committedPass = publicationPass
+        lastIdleInputs = settledInputs
+        deferredIdleRefresh = false
+    }
+
+    private nonisolated static func diffSnapshotEvents(
+        previous: RemoteSnapshot,
+        current: RemoteSnapshot,
+        desktopInstanceID: String
+    ) -> [RemoteEvent] {
         var pendingEvents: [RemoteEvent] = []
 
         if previous.authorization != current.authorization {
             pendingEvents.append(RemoteEvent(
-                desktopInstanceID: pairingManager.desktopInstanceID,
+                desktopInstanceID: desktopInstanceID,
                 type: .authorizationChanged,
                 payload: .authorization(current.authorization)
             ))
@@ -1014,7 +1050,7 @@ final class RemoteGatewayController: NSObject {
             || previous.agentCatalogMetadata != current.agentCatalogMetadata
         {
             pendingEvents.append(RemoteEvent(
-                desktopInstanceID: pairingManager.desktopInstanceID,
+                desktopInstanceID: desktopInstanceID,
                 type: .catalogChanged,
                 payload: .catalog(
                     RemoteCatalogPayload(
@@ -1030,7 +1066,7 @@ final class RemoteGatewayController: NSObject {
         for workspace in current.workspaces where oldWorkspaces[workspace.workspaceID] != workspace {
             let type: RemoteEventType = workspace.isOpen ? .workspaceReady : .workspaceOpening
             pendingEvents.append(RemoteEvent(
-                desktopInstanceID: pairingManager.desktopInstanceID,
+                desktopInstanceID: desktopInstanceID,
                 type: type,
                 workspaceID: workspace.workspaceID,
                 payload: .workspace(workspace)
@@ -1041,7 +1077,7 @@ final class RemoteGatewayController: NSObject {
         for session in current.sessions {
             guard let old = oldSessions[session.sessionID] else {
                 pendingEvents.append(RemoteEvent(
-                    desktopInstanceID: pairingManager.desktopInstanceID,
+                    desktopInstanceID: desktopInstanceID,
                     type: .sessionCreated,
                     workspaceID: session.workspaceID,
                     sessionID: session.sessionID,
@@ -1053,7 +1089,7 @@ final class RemoteGatewayController: NSObject {
             if let event = Self.transcriptRevisionEvent(
                 old: old,
                 current: session,
-                desktopInstanceID: pairingManager.desktopInstanceID
+                desktopInstanceID: desktopInstanceID
             ) {
                 pendingEvents.append(event)
             }
@@ -1079,7 +1115,7 @@ final class RemoteGatewayController: NSObject {
                 .sessionUpdated
             }
             pendingEvents.append(RemoteEvent(
-                desktopInstanceID: pairingManager.desktopInstanceID,
+                desktopInstanceID: desktopInstanceID,
                 type: type,
                 workspaceID: session.workspaceID,
                 sessionID: session.sessionID,
@@ -1091,7 +1127,7 @@ final class RemoteGatewayController: NSObject {
         let currentAttention = Dictionary(uniqueKeysWithValues: current.attentionItems.map { ($0.id, $0) })
         for item in current.attentionItems where oldAttention[item.id] != item {
             pendingEvents.append(RemoteEvent(
-                desktopInstanceID: pairingManager.desktopInstanceID,
+                desktopInstanceID: desktopInstanceID,
                 type: .interactionCreated,
                 sessionID: item.sessionID,
                 payload: .attention(item)
@@ -1099,25 +1135,16 @@ final class RemoteGatewayController: NSObject {
         }
         for id in oldAttention.keys where currentAttention[id] == nil {
             pendingEvents.append(RemoteEvent(
-                desktopInstanceID: pairingManager.desktopInstanceID,
+                desktopInstanceID: desktopInstanceID,
                 type: .interactionResolved,
                 payload: .attentionRemoved(id)
             ))
         }
 
-        for event in RemoteEventCoalescer.coalesce(pendingEvents) {
-            guard generation == irohGeneration, !Task.isCancelled else { return }
-            _ = await publish(event)
-        }
-
-        guard generation == irohGeneration, !Task.isCancelled else { return }
-        lastPublishedSnapshot = current
-        committedPass = publicationPass
-        lastIdleInputs = settledInputs
-        deferredIdleRefresh = false
+        return RemoteEventCoalescer.coalesce(pendingEvents)
     }
 
-    static func transcriptRevisionEvent(
+    nonisolated static func transcriptRevisionEvent(
         old: RemoteSessionSummary,
         current: RemoteSessionSummary,
         desktopInstanceID: String
@@ -1134,7 +1161,7 @@ final class RemoteGatewayController: NSObject {
         )
     }
 
-    static func hasSessionChangeExcludingTranscriptRevision(
+    nonisolated static func hasSessionChangeExcludingTranscriptRevision(
         old: RemoteSessionSummary,
         current: RemoteSessionSummary
     ) -> Bool {

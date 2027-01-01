@@ -3337,6 +3337,171 @@ final class RemoteProducerParityTests: XCTestCase {
         XCTAssertGreaterThan(session.remoteTranscriptMutationRevision, afterAssignment)
     }
 
+    func testIncrementalOffMainFingerprintingMatchesCanonicalAndReusesUnchangedTurns() async {
+        let tracker = RemoteTranscriptRevisionTracker()
+        let session = AgentTabSession(tabID: fixedUUID(946))
+        let sessionID = fixedUUID(947)
+        let baseDate = Date(timeIntervalSinceReferenceDate: 1000)
+
+        func makeTurn(index: Int, answer: String, sequenceOffset: Int? = nil) -> AgentTranscriptTurn {
+            let seq = sequenceOffset ?? (index * 2)
+            let ts = baseDate.addingTimeInterval(Double(seq))
+            let req = AgentChatItem(
+                id: fixedUUID(1000 + index * 10),
+                timestamp: ts,
+                kind: .user,
+                text: "Prompt \(index)",
+                sequenceIndex: seq
+            )
+            let act = AgentTranscriptActivity(
+                id: fixedUUID(1001 + index * 10),
+                timestamp: ts.addingTimeInterval(0.5),
+                sequenceIndex: seq + 1,
+                role: .assistant,
+                itemKind: .assistant,
+                text: answer,
+                isSubstantiveAssistant: true,
+                sealsAssistantBoundary: true
+            )
+            return AgentTranscriptTurn(
+                id: fixedUUID(1002 + index * 10),
+                request: AgentTranscriptRequestAnchor(from: req),
+                responseSpans: [AgentTranscriptProviderResponseSpan(startedAt: ts, activities: [act])],
+                conclusionActivityID: act.id,
+                startedAt: ts,
+                lastActivityAt: act.timestamp
+            )
+        }
+
+        let initialTurns = (0 ..< 5).map { makeTurn(index: $0, answer: "Answer \($0)") }
+        session.transcript = AgentTranscript(turns: initialTurns, nextSequenceIndex: 10)
+        let live1 = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+
+        let rev1 = await tracker.observeLiveAsync(sessionID: sessionID, live: live1)
+        XCTAssertEqual(rev1, 1)
+        let metrics1 = await tracker.test_workerMetrics()
+        XCTAssertGreaterThanOrEqual(metrics1.offMainExecutions, 1)
+        XCTAssertEqual(metrics1.projections, 5)
+        XCTAssertEqual(metrics1.reuses, 0)
+
+        // Identical mutationRevision must hit the O(1) MainActor cache without invoking the worker.
+        let cachedRev1 = await tracker.observeLiveAsync(sessionID: sessionID, live: live1)
+        XCTAssertEqual(cachedRev1, 1)
+        let metricsAfterHit = await tracker.test_workerMetrics()
+        XCTAssertEqual(metricsAfterHit.projections, 5)
+        XCTAssertEqual(metricsAfterHit.reuses, 0)
+
+        // Mutating only the tail turn reuses the 4 unchanged historical turns.
+        var tailMutatedTurns = initialTurns
+        tailMutatedTurns[4] = makeTurn(index: 4, answer: "Answer 4 streamed")
+        session.transcript = AgentTranscript(turns: tailMutatedTurns, nextSequenceIndex: 11)
+        let live2 = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+
+        let rev2 = await tracker.observeLiveAsync(sessionID: sessionID, live: live2)
+        XCTAssertEqual(rev2, 2)
+        let metrics2 = await tracker.test_workerMetrics()
+        XCTAssertEqual(metrics2.reuses, 4)
+        XCTAssertEqual(metrics2.projections, 6)
+
+        // Incremental live fingerprint must match canonical persisted projection bit-for-bit.
+        let persistedRev2 = await tracker.observePersistedAsync(
+            sessionID: sessionID,
+            savedAt: baseDate.addingTimeInterval(50),
+            transcript: live2.transcript
+        )
+        XCTAssertEqual(persistedRev2, 2, "Persisted canonical fingerprint must match incremental live fingerprint")
+
+        // Mutating an earlier historical turn invalidates only that turn and increments revision.
+        var earlyMutatedTurns = tailMutatedTurns
+        earlyMutatedTurns[0] = makeTurn(index: 0, answer: "Answer 0 edited")
+        session.transcript = AgentTranscript(turns: earlyMutatedTurns, nextSequenceIndex: 12)
+        let live3 = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+
+        let rev3 = await tracker.observeLiveAsync(sessionID: sessionID, live: live3)
+        XCTAssertEqual(rev3, 3)
+        let metrics3 = await tracker.test_workerMetrics()
+        XCTAssertEqual(metrics3.reuses, 8)
+        XCTAssertEqual(metrics3.projections, 7)
+
+        // Out-of-order / interleaved cursors across turns must still match canonical persisted fingerprint.
+        let interleavedTurns = [
+            makeTurn(index: 10, answer: "Later sequence", sequenceOffset: 20),
+            makeTurn(index: 11, answer: "Earlier sequence", sequenceOffset: 5)
+        ]
+        let interleavedSessionID = fixedUUID(948)
+        session.transcript = AgentTranscript(turns: interleavedTurns, nextSequenceIndex: 25)
+        let liveInterleaved = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+        let interleavedLiveRev = await tracker.observeLiveAsync(sessionID: interleavedSessionID, live: liveInterleaved)
+        let interleavedPersistedRev = await tracker.observePersistedAsync(
+            sessionID: interleavedSessionID,
+            savedAt: baseDate.addingTimeInterval(100),
+            transcript: liveInterleaved.transcript
+        )
+        XCTAssertEqual(interleavedLiveRev, 1)
+        XCTAssertEqual(interleavedPersistedRev, 1)
+    }
+
+    func testRemoteUUIDLexicographicalComparisonMatchesUUIDStringOrdering() throws {
+        let fixedHexes = [
+            "00000000-0000-0000-0000-000000000000",
+            "00000000-0000-0000-0000-000000000009",
+            "00000000-0000-0000-0000-00000000000A",
+            "00000000-0000-0000-0000-00000000009F",
+            "00000000-0000-0000-0000-0000000000A0",
+            "7FFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+            "80000000-0000-0000-0000-000000000000",
+            "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"
+        ]
+        var uuids = try fixedHexes.map { try XCTUnwrap(UUID(uuidString: $0)) }
+        uuids.append(contentsOf: (0 ..< 64).map { _ in UUID() })
+
+        let expected = uuids.sorted { $0.uuidString < $1.uuidString }
+        let actual = uuids.sorted(by: remoteUUIDLexicographicallyPrecedes)
+        XCTAssertEqual(actual, expected)
+    }
+
+    func testSanitizeTextFastPathRedactsSecretsAndBearerTokensEquivalently() {
+        let ts = Date(timeIntervalSinceReferenceDate: 2000)
+        let texts = [
+            "Plain message without quotes or colons or auth words",
+            #"Normal JSON {"title": "hello", "count": 3}"#,
+            #"Secrets {"api_key": "sk-123", "API-KEY":"abc", "authorization" : "xyz", "password": "pw", "token": "tok", "secret": "sec"}"#,
+            "Auth header Bearer abc.123_~+/=- and mixed bEaReR xyz987",
+            String(repeating: "a", count: 32050)
+        ]
+        let activities = texts.enumerated().map { index, text in
+            AgentTranscriptActivity(
+                id: fixedUUID(1200 + index),
+                timestamp: ts.addingTimeInterval(Double(index)),
+                sequenceIndex: index,
+                role: .assistant,
+                itemKind: .assistant,
+                text: text,
+                isSubstantiveAssistant: true
+            )
+        }
+        let transcript = AgentTranscript(
+            turns: [AgentTranscriptTurn(
+                id: fixedUUID(1250),
+                request: nil,
+                responseSpans: [AgentTranscriptProviderResponseSpan(startedAt: ts, activities: activities)],
+                startedAt: ts
+            )],
+            nextSequenceIndex: activities.count
+        )
+
+        let projected = WindowRemoteReadService.project(transcript: transcript, includeDetails: false)
+        XCTAssertEqual(projected.count, texts.count)
+        XCTAssertEqual(projected[0].text, texts[0])
+        XCTAssertEqual(projected[1].text, texts[1])
+        XCTAssertEqual(
+            projected[2].text,
+            #"Secrets {"api_key": "[REDACTED]", "API-KEY":"[REDACTED]", "authorization" : "[REDACTED]", "password": "[REDACTED]", "token": "[REDACTED]", "secret": "[REDACTED]"}"#
+        )
+        XCTAssertEqual(projected[3].text, "Auth header Bearer [REDACTED] and mixed Bearer [REDACTED]")
+        XCTAssertEqual(projected[4].text, String(repeating: "a", count: 32000) + "\n…")
+    }
+
     private func fingerprintTranscript(firstVisibleText: String) -> AgentTranscript {
         let timestamp = Date(timeIntervalSinceReferenceDate: 500)
         let request = AgentChatItem(

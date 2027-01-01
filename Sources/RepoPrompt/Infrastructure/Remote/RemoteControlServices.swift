@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
 
@@ -29,7 +30,7 @@ struct RemoteSessionRecord: Equatable {
     let workflow: String?
     let workflowID: String?
     let runStartedAt: Date?
-    let transcriptRevision: UInt64?
+    var transcriptRevision: UInt64?
     let agent: String?
     let model: String?
     let reasoningEffort: String?
@@ -139,6 +140,25 @@ protocol WorkflowCatalogService: AnyObject {
     func remoteCatalog() async -> RemoteCatalogRecord
 }
 
+/// Lexicographical comparison equivalent to `lhs.uuidString < rhs.uuidString`
+/// without formatting strings or allocating heap memory.
+nonisolated func remoteUUIDLexicographicallyPrecedes(_ lhs: UUID, _ rhs: UUID) -> Bool {
+    let a = lhs.uuid
+    let b = rhs.uuid
+    let lhsHi = (UInt64(a.0) << 56) | (UInt64(a.1) << 48) | (UInt64(a.2) << 40) | (UInt64(a.3) << 32)
+        | (UInt64(a.4) << 24) | (UInt64(a.5) << 16) | (UInt64(a.6) << 8) | UInt64(a.7)
+    let rhsHi = (UInt64(b.0) << 56) | (UInt64(b.1) << 48) | (UInt64(b.2) << 40) | (UInt64(b.3) << 32)
+        | (UInt64(b.4) << 24) | (UInt64(b.5) << 16) | (UInt64(b.6) << 8) | UInt64(b.7)
+    if lhsHi != rhsHi {
+        return lhsHi < rhsHi
+    }
+    let lhsLo = (UInt64(a.8) << 56) | (UInt64(a.9) << 48) | (UInt64(a.10) << 40) | (UInt64(a.11) << 32)
+        | (UInt64(a.12) << 24) | (UInt64(a.13) << 16) | (UInt64(a.14) << 8) | UInt64(a.15)
+    let rhsLo = (UInt64(b.8) << 56) | (UInt64(b.9) << 48) | (UInt64(b.10) << 40) | (UInt64(b.11) << 32)
+        | (UInt64(b.12) << 24) | (UInt64(b.13) << 16) | (UInt64(b.14) << 8) | UInt64(b.15)
+    return lhsLo < rhsLo
+}
+
 /// The only production-facing composition point needed by the gateway. It
 /// projects authoritative desktop services into the shared wire DTOs and keeps
 /// all path/window/provider implementation details out of the protocol layer.
@@ -166,7 +186,54 @@ final class RemoteSnapshotBuilder {
         transcriptRevisionEpoch: UUID? = nil,
         bootstrap: Bool = false
     ) async -> RemoteSnapshot {
-        let workspaces = await workspaceCatalog.allSavedWorkspaces()
+        let workspaceRecords = await workspaceCatalog.allSavedWorkspaces()
+        let records = if bootstrap {
+            await sessionQuery.bootstrapRemoteSessions()
+        } else {
+            await sessionQuery.remoteSessions()
+        }
+        let catalog = await workflowCatalog.remoteCatalog()
+
+        if workspaceRecords.count >= 16 || records.count >= 16 {
+            return await Task.detached(priority: .userInitiated) {
+                Self.assembleSnapshot(
+                    desktop: desktop,
+                    connection: connection,
+                    authorization: authorization,
+                    workspaceRecords: workspaceRecords,
+                    sessionRecords: records,
+                    catalog: catalog,
+                    eventCursor: eventCursor,
+                    transcriptRevisionEpoch: transcriptRevisionEpoch,
+                    bootstrap: bootstrap
+                )
+            }.value
+        }
+        return Self.assembleSnapshot(
+            desktop: desktop,
+            connection: connection,
+            authorization: authorization,
+            workspaceRecords: workspaceRecords,
+            sessionRecords: records,
+            catalog: catalog,
+            eventCursor: eventCursor,
+            transcriptRevisionEpoch: transcriptRevisionEpoch,
+            bootstrap: bootstrap
+        )
+    }
+
+    private nonisolated static func assembleSnapshot(
+        desktop: RemoteDesktopSummary,
+        connection: RemoteConnectionSummary,
+        authorization: RemoteAuthorizationState,
+        workspaceRecords: [RemoteWorkspaceRecord],
+        sessionRecords: [RemoteSessionRecord],
+        catalog: RemoteCatalogRecord,
+        eventCursor: UInt64,
+        transcriptRevisionEpoch: UUID?,
+        bootstrap: Bool
+    ) -> RemoteSnapshot {
+        let workspaces = workspaceRecords
             .map {
                 RemoteWorkspaceSummary(
                     workspaceID: $0.workspaceID.uuidString,
@@ -180,18 +247,17 @@ final class RemoteSnapshotBuilder {
             }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
 
-        let records = if bootstrap {
-            await sessionQuery.bootstrapRemoteSessions()
-        } else {
-            await sessionQuery.remoteSessions()
-        }
-        let projectedIDs = Set(records.map(\.sessionID))
-        let childIDsByParent = records.reduce(into: [UUID: [UUID]]()) { result, record in
+        let projectedIDs = Set(sessionRecords.map(\.sessionID))
+        let childIDsByParent = sessionRecords.reduce(into: [UUID: [UUID]]()) { result, record in
             guard let parent = record.parentSessionID else { return }
             result[parent, default: []].append(record.sessionID)
         }
-        let sessions = records.map {
-            RemoteSessionSummary(
+        let sessions = sessionRecords.map {
+            let children = childIDsByParent[$0.sessionID, default: []]
+            let sortedChildren = children.count > 1
+                ? children.sorted(by: remoteUUIDLexicographicallyPrecedes)
+                : children
+            return RemoteSessionSummary(
                 sessionID: $0.sessionID,
                 workspaceID: $0.workspaceID.uuidString,
                 composeTabID: $0.composeTabID,
@@ -211,7 +277,7 @@ final class RemoteSnapshotBuilder {
                 lifecycleStage: $0.lifecycleStage,
                 latestMeaningfulActivity: $0.latestMeaningfulActivity,
                 pendingInteraction: $0.pendingInteraction,
-                childSessionIDs: childIDsByParent[$0.sessionID, default: []].sorted { $0.uuidString < $1.uuidString },
+                childSessionIDs: sortedChildren,
                 worktreeSummary: $0.worktreeSummary,
                 mergeAttention: $0.mergeAttention,
                 failureSummary: $0.failureSummary,
@@ -242,7 +308,6 @@ final class RemoteSnapshotBuilder {
             )
         }
 
-        let catalog = await workflowCatalog.remoteCatalog()
         return RemoteSnapshot(
             desktop: desktop,
             connection: connection,
@@ -397,35 +462,71 @@ final class WorkspaceManagerRemoteCatalogService: WorkspaceCatalogService {
         self.windows = windows
     }
 
+    private struct WorkspaceAccumulator {
+        let workspaceID: UUID
+        let name: String
+        var repositoryRootSummary: String?
+        var isOpen: Bool
+        var activeSessionIDs: Set<UUID>
+        var lastActivityAt: Date?
+        var supportsPresentationControl: Bool
+        var needsSort: Bool
+        var orderedSessionIDs: [UUID]
+    }
+
     func allSavedWorkspaces() async -> [RemoteWorkspaceRecord] {
         let nonClosingWindows = windows.filter { !$0.isClosing }
         let openWorkspaceIDs = Set(nonClosingWindows.compactMap(\.workspaceManager.activeWorkspaceID))
-        var records: [UUID: RemoteWorkspaceRecord] = [:]
-        for manager in nonClosingWindows.map(\.workspaceManager) {
-            for workspace in manager.workspaces where !workspace.isEphemeral {
-                let current = RemoteWorkspaceRecord(
-                    workspaceID: workspace.id,
-                    name: workspace.name,
-                    repositoryRootSummary: workspace.repoPaths.first
-                        .map { URL(fileURLWithPath: $0).lastPathComponent },
-                    isOpen: openWorkspaceIDs.contains(workspace.id),
-                    activeSessionIDs: workspace.composeTabs.compactMap(\.activeAgentSessionID),
-                    lastActivityAt: workspace.lastUsed,
-                    supportsPresentationControl: RemoteWorkspacePresentationController.supportsControl(for: workspace)
-                )
-                if let existing = records[workspace.id] {
-                    records[workspace.id] = RemoteWorkspaceRecord(
-                        workspaceID: existing.workspaceID,
-                        name: existing.name,
-                        repositoryRootSummary: existing.repositoryRootSummary ?? current.repositoryRootSummary,
-                        isOpen: existing.isOpen || current.isOpen,
-                        activeSessionIDs: Array(Set(existing.activeSessionIDs + current.activeSessionIDs))
-                            .sorted { $0.uuidString < $1.uuidString },
-                        lastActivityAt: max(existing.lastActivityAt ?? .distantPast, current.lastActivityAt ?? .distantPast),
-                        supportsPresentationControl: existing.supportsPresentationControl && current.supportsPresentationControl
-                    )
+        var accumulators: [UUID: WorkspaceAccumulator] = [:]
+        for window in nonClosingWindows {
+            let manager = window.workspaceManager
+            let workspaces = manager.workspaces
+            for workspaceIndex in workspaces.indices {
+                guard !workspaces[workspaceIndex].isEphemeral else { continue }
+                let workspaceID = workspaces[workspaceIndex].id
+                let isOpen = openWorkspaceIDs.contains(workspaceID)
+                let lastUsed = workspaces[workspaceIndex].lastUsed
+                let supportsControl = RemoteWorkspacePresentationController.supportsControl(for: workspaces[workspaceIndex])
+                if var existing = accumulators[workspaceID] {
+                    if existing.repositoryRootSummary == nil, let firstPath = workspaces[workspaceIndex].repoPaths.first {
+                        existing.repositoryRootSummary = URL(fileURLWithPath: firstPath, isDirectory: false).lastPathComponent
+                    }
+                    existing.isOpen = existing.isOpen || isOpen
+                    existing.lastActivityAt = max(existing.lastActivityAt ?? .distantPast, lastUsed)
+                    existing.supportsPresentationControl = existing.supportsPresentationControl && supportsControl
+                    let tabs = workspaces[workspaceIndex].composeTabs
+                    for tabIndex in tabs.indices {
+                        if let sessionID = tabs[tabIndex].activeAgentSessionID {
+                            existing.activeSessionIDs.insert(sessionID)
+                        }
+                    }
+                    existing.needsSort = true
+                    accumulators[workspaceID] = existing
                 } else {
-                    records[workspace.id] = current
+                    let rootSummary = workspaces[workspaceIndex].repoPaths.first
+                        .map { URL(fileURLWithPath: $0, isDirectory: false).lastPathComponent }
+                    let tabs = workspaces[workspaceIndex].composeTabs
+                    var ordered: [UUID] = []
+                    ordered.reserveCapacity(tabs.count)
+                    var unique: Set<UUID> = []
+                    unique.reserveCapacity(tabs.count)
+                    for tabIndex in tabs.indices {
+                        if let sessionID = tabs[tabIndex].activeAgentSessionID {
+                            ordered.append(sessionID)
+                            unique.insert(sessionID)
+                        }
+                    }
+                    accumulators[workspaceID] = WorkspaceAccumulator(
+                        workspaceID: workspaceID,
+                        name: workspaces[workspaceIndex].name,
+                        repositoryRootSummary: rootSummary,
+                        isOpen: isOpen,
+                        activeSessionIDs: unique,
+                        lastActivityAt: lastUsed,
+                        supportsPresentationControl: supportsControl,
+                        needsSort: false,
+                        orderedSessionIDs: ordered
+                    )
                 }
             }
         }
@@ -439,39 +540,55 @@ final class WorkspaceManagerRemoteCatalogService: WorkspaceCatalogService {
                   let metadata = activation.workspaceLease?.snapshot.document.metadata,
                   !metadata.isEphemeral
             else { continue }
-            let detachedSessionIDs = writers.map(\.sessionID)
             let detachedActivity = writers
                 .map { max($0.session.lastActivityAt, $0.session.activeAgentRunStartedAt ?? .distantPast) }
                 .max()
-            if let existing = records[workspaceID] {
-                records[workspaceID] = RemoteWorkspaceRecord(
-                    workspaceID: existing.workspaceID,
-                    name: existing.name,
-                    repositoryRootSummary: existing.repositoryRootSummary,
-                    isOpen: existing.isOpen,
-                    activeSessionIDs: Array(Set(existing.activeSessionIDs + detachedSessionIDs))
-                        .sorted { $0.uuidString < $1.uuidString },
-                    lastActivityAt: max(existing.lastActivityAt ?? .distantPast, detachedActivity ?? .distantPast),
-                    supportsPresentationControl: existing.supportsPresentationControl
-                )
+            if var existing = accumulators[workspaceID] {
+                for writer in writers {
+                    existing.activeSessionIDs.insert(writer.sessionID)
+                }
+                existing.needsSort = true
+                existing.lastActivityAt = max(existing.lastActivityAt ?? .distantPast, detachedActivity ?? .distantPast)
+                accumulators[workspaceID] = existing
             } else {
                 let name = activation.oversightWorkspaceName ?? metadata.name
                 let primaryRoot = activation.oversightPrimaryRoot ?? metadata.repoPaths.first
-                let rootSummary = primaryRoot.map { URL(fileURLWithPath: $0).lastPathComponent }
+                let rootSummary = primaryRoot.map { URL(fileURLWithPath: $0, isDirectory: false).lastPathComponent }
                 let supportsPresentation = !nonClosingWindows.isEmpty
                     && !metadata.isSystemWorkspace && metadata.consolidatedIntoWorkspaceID == nil
-                records[workspaceID] = RemoteWorkspaceRecord(
+                let unique = Set(writers.map(\.sessionID))
+                accumulators[workspaceID] = WorkspaceAccumulator(
                     workspaceID: workspaceID,
                     name: name,
                     repositoryRootSummary: rootSummary,
                     isOpen: false,
-                    activeSessionIDs: detachedSessionIDs.sorted { $0.uuidString < $1.uuidString },
+                    activeSessionIDs: unique,
                     lastActivityAt: max(metadata.lastUsed, detachedActivity ?? .distantPast),
-                    supportsPresentationControl: supportsPresentation
+                    supportsPresentationControl: supportsPresentation,
+                    needsSort: true,
+                    orderedSessionIDs: []
                 )
             }
         }
-        return Array(records.values)
+        var results: [RemoteWorkspaceRecord] = []
+        results.reserveCapacity(accumulators.count)
+        for accumulator in accumulators.values {
+            let activeSessionIDs: [UUID] = if accumulator.needsSort {
+                accumulator.activeSessionIDs.sorted(by: remoteUUIDLexicographicallyPrecedes)
+            } else {
+                accumulator.orderedSessionIDs
+            }
+            results.append(RemoteWorkspaceRecord(
+                workspaceID: accumulator.workspaceID,
+                name: accumulator.name,
+                repositoryRootSummary: accumulator.repositoryRootSummary,
+                isOpen: accumulator.isOpen,
+                activeSessionIDs: activeSessionIDs,
+                lastActivityAt: accumulator.lastActivityAt,
+                supportsPresentationControl: accumulator.supportsPresentationControl
+            ))
+        }
+        return results
     }
 }
 
@@ -536,11 +653,24 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
 
     private func remoteSessions(bootstrapIDs: Set<UUID>?) async -> [RemoteSessionRecord] {
         var records: [UUID: RemoteSessionRecord] = [:]
-        var sharedDiscoveryAgents = precomputedDiscoveryAgents
-        var sharedDiscoveryLookups = sharedDiscoveryAgents.map(AgentModeViewModel.remoteDiscoveryModelLookups(from:))
-        let sharedSourceAvailability = contexts.first?.agentMode.agentAvailabilityContext
-        let sharedSourceAgents = contexts.first?.agentMode.availableAgents
-        let sharedSourceCodexModels = contexts.first?.agentMode.codexDynamicModels
+        var pendingLiveRevisions: [UUID: AgentSessionRuntimeStore.LiveTranscriptState] = [:]
+        struct DiscoveryCacheEntry {
+            let availability: AgentModelCatalog.AvailabilityContext
+            let availableAgents: [AgentProviderKind]
+            let codexDynamicModels: [CodexAppServerClient.RemoteModel]
+            let discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]
+            let discoveryLookups: [AgentProviderKind: AgentModeViewModel.RemoteDiscoveryModelLookup]
+        }
+        var discoveryCache: [DiscoveryCacheEntry] = []
+        if let firstAgentMode = contexts.first?.agentMode, let precomputedDiscoveryAgents {
+            discoveryCache.append(DiscoveryCacheEntry(
+                availability: firstAgentMode.agentAvailabilityContext,
+                availableAgents: firstAgentMode.availableAgents,
+                codexDynamicModels: firstAgentMode.codexDynamicModels,
+                discoveryAgents: precomputedDiscoveryAgents,
+                discoveryLookups: AgentModeViewModel.remoteDiscoveryModelLookups(from: precomputedDiscoveryAgents)
+            ))
+        }
         for context in contexts {
             let workspaceID = context.agentMode.sessionIndexOwner?.workspaceID
                 ?? context.workspaceManager.activeWorkspaceID
@@ -553,21 +683,28 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 Array(index.values)
             }
             guard !entries.isEmpty else { continue }
-            let canReuseShared = context.agentMode.agentAvailabilityContext == sharedSourceAvailability
-                && context.agentMode.availableAgents == sharedSourceAgents
-                && context.agentMode.codexDynamicModels == sharedSourceCodexModels
+            let availability = context.agentMode.agentAvailabilityContext
+            let availableAgents = context.agentMode.availableAgents
+            let codexDynamicModels = context.agentMode.codexDynamicModels
             let discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]
             let discoveryLookups: [AgentProviderKind: AgentModeViewModel.RemoteDiscoveryModelLookup]
-            if canReuseShared, let existingAgents = sharedDiscoveryAgents, let existingLookups = sharedDiscoveryLookups {
-                discoveryAgents = existingAgents
-                discoveryLookups = existingLookups
+            if let cached = discoveryCache.first(where: {
+                $0.availability == availability
+                    && $0.availableAgents == availableAgents
+                    && $0.codexDynamicModels == codexDynamicModels
+            }) {
+                discoveryAgents = cached.discoveryAgents
+                discoveryLookups = cached.discoveryLookups
             } else {
                 let builtAgents = context.agentMode.remoteDiscoveryAgents()
                 let builtLookups = AgentModeViewModel.remoteDiscoveryModelLookups(from: builtAgents)
-                if canReuseShared {
-                    sharedDiscoveryAgents = builtAgents
-                    sharedDiscoveryLookups = builtLookups
-                }
+                discoveryCache.append(DiscoveryCacheEntry(
+                    availability: availability,
+                    availableAgents: availableAgents,
+                    codexDynamicModels: codexDynamicModels,
+                    discoveryAgents: builtAgents,
+                    discoveryLookups: builtLookups
+                ))
                 discoveryAgents = builtAgents
                 discoveryLookups = builtLookups
             }
@@ -577,14 +714,30 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                     tabID: entry.tabID,
                     liveByTabID: liveByTabID
                 )
+                let lastUpdatedAt = Self.indexedUpdateTime(for: entry, live: live)
+                if let existing = records[entry.id], existing.lastUpdatedAt >= lastUpdatedAt {
+                    continue
+                }
                 let runState = Self.indexedRunState(for: entry, live: live)
-                let transcriptRevision: UInt64? = if let live {
-                    revisionTracker?.observeLive(
-                        sessionID: entry.id,
-                        live: AgentSessionRuntimeStore.readLiveTranscriptState(for: live)
-                    )
+                var pendingLiveState: AgentSessionRuntimeStore.LiveTranscriptState?
+                let transcriptRevision: UInt64?
+                if let live {
+                    if let revisionTracker {
+                        let liveState = AgentSessionRuntimeStore.readLiveTranscriptState(for: live)
+                        if let cached = revisionTracker.cachedLiveRevision(
+                            sessionID: entry.id,
+                            liveMutationRevision: liveState.mutationRevision
+                        ) {
+                            transcriptRevision = cached
+                        } else {
+                            transcriptRevision = nil
+                            pendingLiveState = liveState
+                        }
+                    } else {
+                        transcriptRevision = nil
+                    }
                 } else if let cached = revisionTracker?.cachedPersistedRevision(sessionID: entry.id, savedAt: entry.savedAt) {
-                    cached
+                    transcriptRevision = cached
                 } else if bootstrapIDs == nil, revisionTracker?.revision(for: entry.id) != nil,
                           case .absent = RemoteDetachedCanonicalHostResolver.resolveWriter(sessionID: entry.id, windows: windows),
                           let workspace = context.workspaceManager.workspace(withID: workspaceID),
@@ -592,12 +745,13 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                           case .absent = RemoteDetachedCanonicalHostResolver.resolveWriter(sessionID: entry.id, windows: windows)
                 {
                     // A detached live owner must not alternate between saved and live revisions.
-                    revisionTracker?.observePersisted(
-                        sessionID: entry.id, savedAt: entry.savedAt,
-                        fingerprint: .persisted(transcript: persisted.transcript ?? .empty)
+                    transcriptRevision = await revisionTracker?.observePersistedAsync(
+                        sessionID: entry.id,
+                        savedAt: entry.savedAt,
+                        transcript: persisted.transcript ?? .empty
                     )
                 } else {
-                    nil
+                    transcriptRevision = nil
                 }
                 let selectionCapabilities: AgentSessionSelectionCapabilities? = if let live {
                     context.agentMode.mcpSessionSelectionCapabilities(
@@ -640,20 +794,31 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                     worktreeSummary: entry.worktreeBindingSummaries.isEmpty ? nil : "Worktree configured",
                     mergeAttention: entry.activeWorktreeMergeSummaries.isEmpty ? nil : "Merge review available",
                     failureSummary: runState == .failed ? "Agent run failed" : nil,
-                    lastUpdatedAt: Self.indexedUpdateTime(for: entry, live: live),
+                    lastUpdatedAt: lastUpdatedAt,
                     isLive: live != nil,
                     workflowID: live?.originWorkflowID ?? entry.originWorkflowID,
                     runStartedAt: live?.lastRunStartedAt ?? entry.lastRunStartedAt,
                     transcriptRevision: transcriptRevision,
                     configurationControls: selectionCapabilities.map(Self.remoteConfigurationControls)
                 )
-                if let existing = records[record.sessionID], existing.lastUpdatedAt >= record.lastUpdatedAt {
-                    continue
-                }
                 records[record.sessionID] = record
+                if let pendingLiveState {
+                    pendingLiveRevisions[record.sessionID] = pendingLiveState
+                } else {
+                    pendingLiveRevisions.removeValue(forKey: record.sessionID)
+                }
             }
         }
-        // Persisted reads above can suspend. Snapshot only current detached owners now.
+        if let revisionTracker, !pendingLiveRevisions.isEmpty {
+            let computed = await revisionTracker.observeLiveBatchAsync(
+                pendingLiveRevisions.map { ($0.key, $0.value) }
+            )
+            for (sessionID, revision) in computed {
+                records[sessionID]?.transcriptRevision = revision
+            }
+        }
+        // Persisted reads and off-main fingerprinting above can suspend. Snapshot only current detached owners now.
+        var pendingDetachedLive: [(sessionID: UUID, live: AgentSessionRuntimeStore.LiveTranscriptState)] = []
         for detached in RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows) {
             let sessionID = detached.sessionID
             if let bootstrapIDs, !bootstrapIDs.contains(sessionID) { continue }
@@ -670,7 +835,20 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 discoveryAgents: discoveryAgents
             )
             guard let liveState = detached.writer.readLiveTranscriptState() else { continue }
-            let transcriptRevision = revisionTracker?.observeLive(sessionID: sessionID, live: liveState)
+            let transcriptRevision: UInt64?
+            if let revisionTracker {
+                if let cached = revisionTracker.cachedLiveRevision(
+                    sessionID: sessionID,
+                    liveMutationRevision: liveState.mutationRevision
+                ) {
+                    transcriptRevision = cached
+                } else {
+                    transcriptRevision = nil
+                    pendingDetachedLive.append((sessionID, liveState))
+                }
+            } else {
+                transcriptRevision = nil
+            }
             let activity: String? = switch runState {
             case .opening, .working: session.runningStatusText
             case .waitingForInput: session.waitingPrompt
@@ -707,6 +885,12 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 configurationControls: selectionCapabilities.map(Self.remoteConfigurationControls)
             )
             records[sessionID] = record
+        }
+        if let revisionTracker, !pendingDetachedLive.isEmpty {
+            let computed = await revisionTracker.observeLiveBatchAsync(pendingDetachedLive)
+            for (sessionID, revision) in computed {
+                records[sessionID]?.transcriptRevision = revision
+            }
         }
         return Array(records.values)
     }
