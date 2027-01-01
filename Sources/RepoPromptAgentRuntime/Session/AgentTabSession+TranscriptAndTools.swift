@@ -498,6 +498,20 @@ package extension AgentTabSession {
         displayProjectionTranscriptRevision = nil
     }
 
+    /// Releases display-only projection caches for an inactive tab while keeping canonical
+    /// `transcript`, `items`, `transcriptProjectionCounts`, and `transcriptAnalyticsSnapshot`
+    /// intact. Reopening the tab transparently rebuilds display projections off-main.
+    func evictDisplayProjections() {
+        baseTranscriptProjection = .empty
+        fullTranscriptProjection = .empty
+        workingTranscriptProjection = .empty
+        transcriptProjection = .empty
+        turnProjectionCaches.removeAll(keepingCapacity: false)
+        archivedTranscriptSnapshot = .empty
+        displayProjectionSyncState = nil
+        displayProjectionTranscriptRevision = nil
+    }
+
     func replaceItems(_ items: [AgentChatItem]) {
         setItemsSilently(items, reason: .testOverride)
         pendingTurnRuntimeAnchors.removeAll()

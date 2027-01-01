@@ -180,14 +180,13 @@ final class AgentTranscriptUIStore {
     private struct CachedRenderEntries {
         let scope: AgentSessionPresentationScope?
         let entries: AgentTranscriptRenderEntries
-        let accessSequence: UInt64
     }
 
-    private static let maxCachedRenderEntriesTabs = 16
+    private static let maxWarmTranscriptTabs = 4
 
     @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     @ObservationIgnored private var cachedRenderEntriesByTabID: [UUID: CachedRenderEntries] = [:]
-    @ObservationIgnored private var renderEntriesCacheClock: UInt64 = 0
+    @ObservationIgnored private var recentlyPresentedTabIDs: [UUID] = []
     @ObservationIgnored private let paneTargetSubject = CurrentValueSubject<AgentTranscriptPaneTarget, Never>(
         AgentTranscriptUISnapshot.empty.paneTarget
     )
@@ -227,6 +226,28 @@ final class AgentTranscriptUIStore {
         self.disclosures = disclosures ?? AgentTranscriptDisclosureStore()
     }
 
+    /// One recency order bounds both render entries and runtime projections.
+    /// A tab can become active while its rows are still loading.
+    func recordPresentedTab(_ tabID: UUID, isOpen: (UUID) -> Bool) -> [UUID] {
+        recentlyPresentedTabIDs.removeAll { id in
+            guard !isOpen(id) else { return false }
+            cachedRenderEntriesByTabID.removeValue(forKey: id)
+            return true
+        }
+        markRecent(tabID)
+        return recentlyPresentedTabIDs
+    }
+
+    private func markRecent(_ tabID: UUID) {
+        guard recentlyPresentedTabIDs.first != tabID else { return }
+        recentlyPresentedTabIDs.removeAll { $0 == tabID }
+        recentlyPresentedTabIDs.insert(tabID, at: 0)
+        if recentlyPresentedTabIDs.count > Self.maxWarmTranscriptTabs {
+            let evicted = recentlyPresentedTabIDs.removeLast()
+            cachedRenderEntriesByTabID.removeValue(forKey: evicted)
+        }
+    }
+
     func update(_ snapshot: AgentTranscriptUISnapshot) {
         guard self.snapshot != snapshot else {
             #if DEBUG
@@ -242,6 +263,7 @@ final class AgentTranscriptUIStore {
             && self.snapshot.paneTarget == snapshot.paneTarget
         if self.snapshot.paneTarget.owner != snapshot.paneTarget.owner {
             cachedRenderEntriesByTabID.removeAll(keepingCapacity: true)
+            recentlyPresentedTabIDs.removeAll(keepingCapacity: true)
         }
         let cacheTabID = snapshot.presentation.tabID ?? snapshot.currentTabID
         let scope = snapshot.paneTarget.scope
@@ -262,17 +284,8 @@ final class AgentTranscriptUIStore {
         }
         if let cacheTabID {
             if snapshot.panePresentation == .transcript, !blocks.isEmpty, let entries = snapshot.renderEntries {
-                renderEntriesCacheClock &+= 1
-                cachedRenderEntriesByTabID[cacheTabID] = CachedRenderEntries(
-                    scope: scope,
-                    entries: entries,
-                    accessSequence: renderEntriesCacheClock
-                )
-                if cachedRenderEntriesByTabID.count > Self.maxCachedRenderEntriesTabs,
-                   let lruTabID = cachedRenderEntriesByTabID.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key
-                {
-                    cachedRenderEntriesByTabID.removeValue(forKey: lruTabID)
-                }
+                markRecent(cacheTabID)
+                cachedRenderEntriesByTabID[cacheTabID] = CachedRenderEntries(scope: scope, entries: entries)
             } else if blocks.isEmpty,
                       snapshot.panePresentation != .resolving,
                       snapshot.panePresentation != .restoring

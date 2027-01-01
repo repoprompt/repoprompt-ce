@@ -234,7 +234,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
         let composition = try XCTUnwrap(persistence.composition as? SavedHostPersistenceComposition)
         composition.saveAdmissionOverride = { session in
-            // Queue a source refresh after the canonical read, with no suspension before save folds it.
+            // Admit the edit after the workspace read, before the save captures its snapshot.
             if readWorkspace, pendingRefresh == nil {
                 session.updateLastItem { $0.text = updatedText }
                 pendingRefresh = session.derivedTranscriptRefreshTask
@@ -248,11 +248,39 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
         defer { observation.cancel() }
 
-        try await persistence.flushSaveRequired(for: session.tabID, workspaceID: workspace.id).get()
+        // The save must fold the pending edit into storage independently of the display worker.
+        #if DEBUG
+            let gate = TestReleaseFence(name: "detached transcript refresh")
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { onMain in
+                XCTAssertFalse(onMain)
+                await gate.enterAndWait()
+            }
+            defer {
+                AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil)
+                gate.release()
+            }
+            let saved = expectation(description: "Save finished with the display refresh suspended")
+            let save = Task {
+                defer { saved.fulfill() }
+                return await persistence.flushSaveRequired(for: session.tabID, workspaceID: workspace.id)
+            }
+            await fulfillment(of: [saved], timeout: 10)
+            XCTAssertEqual(session.workingTranscriptProjection.workingRows.last?.text, originalText)
+            gate.release()
+            try await save.value.get()
+        #else
+            try await persistence.flushSaveRequired(for: session.tabID, workspaceID: workspace.id).get()
+        #endif
 
-        XCTAssertTrue(try XCTUnwrap(pendingRefresh).isCancelled)
+        let refresh = try XCTUnwrap(pendingRefresh)
+        await refresh.value
+        XCTAssertFalse(refresh.isCancelled)
         XCTAssertEqual(session.workingTranscriptProjection.workingRows.last?.text, updatedText)
         XCTAssertEqual(publishedText, updatedText)
+        let id = try XCTUnwrap(session.activeAgentSessionID)
+        let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: id, for: workspace)
+        let transcript = try XCTUnwrap(loaded?.transcript)
+        XCTAssertEqual(AgentTranscriptIO.flattenFullTranscript(transcript).last?.text, updatedText)
     }
 
     func testObservedSourceMutationPersistsAndRefreshesWithoutPresentation() async throws {
