@@ -34,19 +34,63 @@ public final class ReviewGitRepositoryFixture: Sendable {
         return root
     }
 
+    private static let resolvedGitURL: URL = {
+        let env = ProcessInfo.processInfo.environment
+        // Resolve the real git binary once so every fixture call avoids /usr/bin/env
+        // and the macOS /usr/bin/git xcrun shim overhead.
+        if let developerDir = env["DEVELOPER_DIR"], !developerDir.isEmpty {
+            let candidate = URL(fileURLWithPath: developerDir)
+                .appendingPathComponent("usr/bin/git")
+            if FileManager.default.isExecutableFile(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        let probe = Process()
+        let pipe = Pipe()
+        probe.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        probe.arguments = ["--find", "git"]
+        probe.standardOutput = pipe
+        probe.standardError = FileHandle.nullDevice
+        if (try? probe.run()) != nil {
+            probe.waitUntilExit()
+            if probe.terminationStatus == 0 {
+                let path = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !path.isEmpty, FileManager.default.isExecutableFile(atPath: path) {
+                    return URL(fileURLWithPath: path)
+                }
+            }
+        }
+        for fallback in ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"] {
+            if FileManager.default.isExecutableFile(atPath: fallback) {
+                return URL(fileURLWithPath: fallback)
+            }
+        }
+        return URL(fileURLWithPath: "/usr/bin/git")
+    }()
+
     public func initializeRepository(at root: URL, separateGitDirectory: URL? = nil) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        var arguments = ["init"]
+        var arguments = ["init", "-q", "-b", "main"]
         if let separateGitDirectory {
             arguments.append("--separate-git-dir=\(separateGitDirectory.path)")
         }
         arguments.append(root.path)
         _ = try runGit(arguments, at: sandbox)
-        _ = try runGit(["config", "user.name", "RepoPrompt Test"], at: root)
-        _ = try runGit(["config", "user.email", "repoprompt@example.test"], at: root)
-        _ = try runGit(["config", "commit.gpgSign", "false"], at: root)
-        _ = try runGit(["config", "core.autocrlf", "false"], at: root)
-        _ = try runGit(["checkout", "-b", "main"], at: root)
+        let configURL = (separateGitDirectory ?? root.appendingPathComponent(".git", isDirectory: true))
+            .appendingPathComponent("config")
+        let existingConfig = (try? String(contentsOf: configURL, encoding: .utf8)) ?? ""
+        let testConfig = """
+
+        [user]
+        \tname = RepoPrompt Test
+        \temail = repoprompt@example.test
+        [commit]
+        \tgpgSign = false
+        [core]
+        \tautocrlf = false
+        """
+        try (existingConfig + testConfig).write(to: configURL, atomically: true, encoding: .utf8)
     }
 
     public func write(_ contents: String, to relativePath: String, at root: URL) throws {
@@ -63,7 +107,7 @@ public final class ReviewGitRepositoryFixture: Sendable {
     }
 
     public func commit(_ message: String, at root: URL) throws {
-        _ = try runGit(["commit", "-m", message], at: root)
+        _ = try runGit(["commit", "-q", "-m", message], at: root)
     }
 
     public func headBlobOID(for relativePath: String, at root: URL) throws -> String {
@@ -77,8 +121,8 @@ public final class ReviewGitRepositoryFixture: Sendable {
         let process = Process()
         let standardOutput = Pipe()
         let standardError = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["git"] + arguments
+        process.executableURL = Self.resolvedGitURL
+        process.arguments = arguments
         process.currentDirectoryURL = root
         process.standardOutput = standardOutput
         process.standardError = standardError

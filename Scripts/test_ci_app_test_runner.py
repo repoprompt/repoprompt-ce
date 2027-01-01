@@ -1240,10 +1240,65 @@ class SuiteCostPlannerTests(unittest.TestCase):
             with self.subTest(rows=rows), mock.patch.object(runner, 'SLOW_SUITE_ESTIMATES', rows), \
                     self.assertRaises(ValueError):
                 runner.assign_suites_to_shards({}, 4)  # Even unused bad rows are rejected.
-        self.assertEqual(len(runner._validated_suite_estimates()), 20)
+        self.assertEqual(len(runner._validated_suite_estimates()), 32)
         for count in (True, False, 0, -1, 1.5, '1'):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 runner.assign_suites_to_shards({'Target.Suite': count}, 4)
+
+    def test_parallel_shard_schedules_slow_weighted_suites_before_fast_high_count_suites(self):
+        # A 2-method suite estimated at 200s must be scheduled before a 50-method
+        # unestimated suite (50 * 250ms = 12.5s) so it never tail-straggles.
+        started: list[str] = []
+
+        def fake_execute_logged(cmd, cwd, env, log_path, **kwargs):
+            suite = cmd[-2]
+            started.append(suite)
+            methods = suite_methods[suite]
+            lines = [
+                f"Test Case '-[{suite} {m.split('/', 1)[1]}]' passed (0.001 seconds)."
+                for m in methods
+            ]
+            lines.append(
+                f"Test Suite 'Selected tests' passed at 2027-01-01 00:00:00.000.\n"
+                f"\t Executed {len(methods)} tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds"
+            )
+            return 0, "\n".join(lines) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = root / "shard.json"
+            bundle = root / "T.xctest"
+            bundle.mkdir()
+            suite_methods = {
+                "T.FastMany": [f"T.FastMany/test{i}" for i in range(1, 51)],
+                "T.SlowLowCount": ["T.SlowLowCount/testA", "T.SlowLowCount/testB"],
+            }
+            with mock.patch.object(runner, "SLOW_SUITE_ESTIMATES", (("T.SlowLowCount", 200000, 2),)), \
+                 mock.patch.object(runner, "compile_userdefaults_sandbox_dylib", return_value=None), \
+                 mock.patch.object(runner, "execute_logged", side_effect=fake_execute_logged), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO):
+                # Use jobs=2; verify submission order by patching ThreadPoolExecutor.submit.
+                submitted: list[str] = []
+                orig_submit = runner.ThreadPoolExecutor.submit
+
+                def spy_submit(pool_self, fn, *args, **kwargs):
+                    if args:
+                        submitted.append(args[0])
+                    return orig_submit(pool_self, fn, *args, **kwargs)
+
+                with mock.patch.object(runner.ThreadPoolExecutor, "submit", spy_submit):
+                    rc = runner.run_selected_suites(
+                        ["T.FastMany", "T.SlowLowCount"],
+                        swift_binary="swift",
+                        cwd=root,
+                        bundle_selection=runner.BundleSelection(bundle, {}, ("/x/xctest",)),
+                        sandbox_root=root / "sb",
+                        suite_methods=suite_methods,
+                        receipt_path=receipt,
+                        jobs=2,
+                    )
+            self.assertEqual(rc, 0)
+            self.assertEqual(submitted, ["T.SlowLowCount", "T.FastMany"])
 
 
 class TestBundleResolutionTests(unittest.TestCase):

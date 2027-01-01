@@ -1795,7 +1795,9 @@ private struct SidebarLayoutProbe: View {
 /// `AgentSessionRow` body evaluations.
 @MainActor
 final class AgentSidebarRowInvalidationTests: XCTestCase {
-    private static let rowCount = 500
+    /// 120 rows is ~6x the 700pt viewport height, so ~100 rows remain offscreen
+    /// to exercise LazyVStack virtualization while keeping per-test setup fast.
+    private static let rowCount = 120
 
     @MainActor
     private struct Fixture {
