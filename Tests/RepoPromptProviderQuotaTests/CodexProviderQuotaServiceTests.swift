@@ -5,8 +5,8 @@ import XCTest
 /// Lifecycle contract for the Codex quota service.
 ///
 /// The properties under test are the ones that keep an opt-in observability feature from
-/// costing anything when it is off: no transport while disabled, no polling loop, reads
-/// single-flighted, and publication equality-gated.
+/// costing anything when it is off: no transport while disabled, bounded display cadence while
+/// active, reads single-flighted, and publication equality-gated.
 final class CodexProviderQuotaServiceTests: XCTestCase {
     private let observedAt = Date(timeIntervalSince1970: 1_700_000_000)
 
@@ -15,6 +15,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
     private actor FakeQuotaClient: CodexQuotaAppServerClient {
         private(set) var startCount = 0
         private(set) var completedStartCount = 0
+        private(set) var running = false
         private(set) var stopCount = 0
         private(set) var requestedMethods: [String] = []
         private var notificationContinuation: AsyncStream<CodexQuotaNotification>.Continuation?
@@ -58,6 +59,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
             }
             completedStartCount += 1
             if let failure { throw failure }
+            running = true
         }
 
         func subscribeNotifications() async -> AsyncStream<CodexQuotaNotification> {
@@ -76,6 +78,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         }
 
         func stop() async {
+            running = false
             stopCount += 1
         }
 
@@ -183,7 +186,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, factoryCount) = makeService(client: client)
 
         // Subscribing while disabled must not start anything.
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         var iterator = stream.makeAsyncIterator()
         let first = await iterator.next()
 
@@ -203,7 +206,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
         let loaded = await waitUntil { if case .loaded = await service.test_status() { true } else { false } }
         XCTAssertTrue(loaded, "expected a loaded snapshot")
@@ -217,23 +220,184 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         XCTAssertTrue(stopped, "the owned process is stopped")
     }
 
-    // MARK: - Reads
+    // MARK: - Reads and bounded display cadence
 
-    func testEnabledServiceIssuesExactlyOnePrimingReadAndDoesNotPoll() async {
+    func testEnabledServiceIssuesExactlyOnePrimingReadAndDoesNotPollWhenFresh() async {
         let client = FakeQuotaClient(response: readResponse(primaryUsedPercent: 62))
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
 
         let loaded = await waitUntil { if case .loaded = await service.test_status() { true } else { false } }
         XCTAssertTrue(loaded)
 
-        // There is no timer: waiting must not produce further reads.
+        // The reading is fresh: waiting must not produce further reads.
         try? await Task.sleep(nanoseconds: 400_000_000)
         let methods = await client.requestedMethods
-        XCTAssertEqual(methods, ["account/rateLimits/read"], "primed once, never polled")
+        XCTAssertEqual(methods, ["account/rateLimits/read"], "primed once while fresh")
+    }
+
+    func testVisibleCodexReadingAutoRefreshesAtFiveMinutesAndAfterTurnActivity() async {
+        let client = FakeQuotaClient(response: readResponse(primaryUsedPercent: 25))
+        let clock = TestClock(observedAt)
+        var policy = ProviderUsageRefreshPolicy.codexAppServer
+        policy.evaluationInterval = 0.02
+        let service = CodexProviderQuotaService(
+            clientFactory: { client },
+            accountIDProvider: { "acct-123" },
+            requestTimeout: 5,
+            policy: policy,
+            now: { clock.now }
+        )
+        await service.setEnabled(true)
+        let stream = await service.statusStream(.display)
+        let primed = await waitUntil {
+            guard case .loaded = await service.test_status() else { return false }
+            return await service.test_hasInFlightRead() == false
+        }
+        XCTAssertTrue(primed)
+
+        clock.advance(by: 4 * 60)
+        await service.refresh(.display)
+        let beforeDue = await client.requestedMethods.count
+        XCTAssertEqual(beforeDue, 1)
+
+        await client.setResponse(readResponse(primaryUsedPercent: 40))
+        clock.advance(by: 61)
+        let refreshed = await waitUntil {
+            guard let snapshot = await service.latestSnapshot(),
+                  snapshot.buckets.first?.window(role: "primary")?.percent?.rawValue == 40 else { return false }
+            return await service.test_hasInFlightRead() == false
+        }
+        XCTAssertTrue(refreshed, "visible Codex readings refresh at 5 minutes instead of waiting 75 minutes")
+
+        clock.advance(by: 30)
+        await service.refresh(.activity)
+        let tooSoon = await client.requestedMethods.count
+        XCTAssertEqual(tooSoon, 2)
+
+        clock.advance(by: 35)
+        await service.refresh(.activity)
+        let afterTurn = await client.requestedMethods.count
+        XCTAssertEqual(afterTurn, 3, "a finished Codex turn refreshes after the 60-second activity cooldown")
+
+        await service.setAppActive(false)
+        clock.advance(by: 30 * 60)
+        await service.refresh(.activity)
+        await service.refresh(.foreground)
+        await service.refresh(.display)
+        let whileInactive = await client.requestedMethods.count
+        XCTAssertEqual(whileInactive, 3, "Codex idles while the app is out of focus")
+
+        await service.shutdown()
+        withExtendedLifetime(stream) {}
+    }
+
+    func testInactiveLaunchWaitsForForegroundBeforeStartingCodex() async {
+        let client = FakeQuotaClient(response: readResponse(primaryUsedPercent: 62))
+        let clients = ClientSequence([client])
+        let service = CodexProviderQuotaService(
+            clientFactory: { clients.next() },
+            accountIDProvider: { "acct-123" },
+            appActive: false
+        )
+        await service.setEnabled(true)
+        let display = await service.subscribe(.display)
+        await service.refresh(.activity)
+        await service.refresh(.foreground)
+        await service.handleManagedAuthenticationEstablished(accountID: "acct-123", authGeneration: 0)
+        XCTAssertEqual(clients.value, 0, "inactive display demand must not spawn a process")
+
+        await service.setAppActive(true)
+        let loaded = await waitUntil { await service.latestSnapshot() != nil }
+        XCTAssertTrue(loaded)
+        let starts = await client.startCount
+        let requests = await client.requestedMethods
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(requests, ["account/rateLimits/read"])
+        await service.shutdown()
+        withExtendedLifetime(display) {}
+    }
+
+    func testStartupFailureBacksOffBeforeNewClientOrActivity() async {
+        struct StartupFailure: Error {}
+        let failed = FakeQuotaClient(response: [:])
+        await failed.setFailure(StartupFailure())
+        let recovery = FakeQuotaClient(response: readResponse(primaryUsedPercent: 42))
+        let clients = ClientSequence([failed, recovery])
+        let clock = TestClock(observedAt)
+        let service = CodexProviderQuotaService(
+            clientFactory: { clients.next() },
+            accountIDProvider: { "acct-123" },
+            now: { clock.now }
+        )
+        await service.setEnabled(true)
+        let first = await service.subscribe(.display)
+        let failureSettled = await waitUntil {
+            guard case .unavailable = await service.test_status() else { return false }
+            return await service.test_hasTransport() == false
+        }
+        XCTAssertTrue(failureSettled)
+        let admission = await service.test_admission()
+        let attempts = await failed.startCount
+        XCTAssertEqual(attempts, 1, "push and read share one launch")
+        XCTAssertEqual(admission.failureCount, 1)
+        XCTAssertEqual(admission.lastAttempt, clock.now)
+
+        let second = await service.subscribe(.display)
+        await service.refresh(.activity)
+        await service.refresh(.foreground)
+        clock.advance(by: service.policy.failureBackoffBase - 1)
+        await service.refresh(.activity)
+        XCTAssertEqual(clients.value, 1, "neither new surfaces nor turn completions bypass startup backoff")
+        clock.advance(by: 1)
+        await service.refresh(.activity)
+        let methods = await recovery.requestedMethods
+        XCTAssertEqual(methods, ["account/rateLimits/read"])
+        XCTAssertEqual(clients.value, 2)
+        await service.shutdown()
+        withExtendedLifetime((first, second)) {}
+    }
+
+    func testLostDisplayDuringStartupCannotSpendPassiveDemand() async {
+        let first = FakeQuotaClient(response: readResponse(primaryUsedPercent: 10))
+        await first.holdTransportStarts()
+        let second = FakeQuotaClient(response: readResponse(primaryUsedPercent: 20))
+        let clients = ClientSequence([first, second])
+        let service = CodexProviderQuotaService(clientFactory: { clients.next() }, accountIDProvider: { "acct-123" })
+        await service.setEnabled(true)
+        let passive = await service.subscribe(.passive)
+        var display: AsyncStream<ProviderUsageUpdate>? = await service.subscribe(.display)
+        let started = await waitUntil { await first.startCount > 0 }
+        XCTAssertTrue(started)
+        withExtendedLifetime(display) {}
+        display = nil
+        let released = await waitUntil { await service.test_subscriberCount() == 1 }
+        XCTAssertTrue(released)
+        let stopped = await service.test_hasTransport() == false
+        XCTAssertTrue(stopped, "a passive lease cannot finish starting an automatic read")
+        await first.releaseTransportStarts()
+        let retired = await waitUntil {
+            guard await first.completedStartCount == 1 else { return false }
+            return await first.running == false
+        }
+        XCTAssertTrue(retired)
+        await service.refresh(.activity)
+        let abandoned = await first.requestedMethods
+        XCTAssertEqual(abandoned, [])
+        XCTAssertEqual(clients.value, 1)
+
+        await service.refreshForAdvisory()
+        await service.refreshForAdvisory()
+        let advisory = await second.requestedMethods
+        XCTAssertEqual(advisory, ["account/rateLimits/read"], "one advisory acquisition, with no priming duplicate")
+        await service.refresh(.manual)
+        let manual = await second.requestedMethods
+        XCTAssertEqual(manual.count, 2, "manual acquisition remains available to a live observer")
+        await service.shutdown()
+        withExtendedLifetime(passive) {}
     }
 
     func testConcurrentRefreshesAreSingleFlighted() async {
@@ -242,9 +406,9 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         defer { withExtendedLifetime(stream) {} }
-        // Loaded is published before the priming read releases its single-flight registration.
+        // Advance only after the priming read has settled.
         let primingFinished = await waitUntil {
             guard case .loaded = await service.test_status() else { return false }
             let reading = await service.test_hasInFlightRead()
@@ -257,9 +421,9 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         }
         let primingReads = await client.requestedMethods.count
 
-        async let first: Void = service.refreshNow()
-        async let second: Void = service.refreshNow()
-        async let third: Void = service.refreshNow()
+        async let first: Void = service.refresh(.manual)
+        async let second: Void = service.refresh(.manual)
+        async let third: Void = service.refresh(.manual)
         _ = await (first, second, third)
 
         let methods = await client.requestedMethods
@@ -298,7 +462,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         await service.setEnabled(true)
         // Enabled, but nothing is observing: a manual refresh must not manufacture a
         // transport that no teardown path will ever reclaim.
-        await service.refreshNow()
+        await service.refresh(.manual)
 
         XCTAssertEqual(factoryCount(), 0, "no client is constructed for an unobserved refresh")
         let startCount = await client.startCount
@@ -314,7 +478,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        var stream: AsyncStream<ProviderQuotaStatus>? = await service.subscribe()
+        var stream: AsyncStream<ProviderQuotaStatus>? = await service.statusStream()
         let loaded = await waitUntil { if case .loaded = await service.test_status() { true } else { false } }
         XCTAssertTrue(loaded)
 
@@ -325,7 +489,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         XCTAssertTrue(tornDown)
         let readsBefore = await client.requestedMethods.count
 
-        await service.refreshNow()
+        await service.refresh(.manual)
 
         let readsAfter = await client.requestedMethods.count
         XCTAssertEqual(readsAfter, readsBefore, "a refresh raced past teardown spends no read")
@@ -340,10 +504,10 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        var stream: AsyncStream<ProviderQuotaStatus>? = await service.subscribe()
+        var stream: AsyncStream<ProviderQuotaStatus>? = await service.statusStream()
         _ = await waitUntil { await service.test_hasTransport() }
 
-        async let refresh: Void = service.refreshNow()
+        async let refresh: Void = service.refresh(.manual)
         try? await Task.sleep(nanoseconds: 50_000_000)
         // Surface disappears mid-read.
         stream = nil
@@ -368,17 +532,20 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         )
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
-        let bothStarted = await waitUntil { await retiredClient.startCount == 2 }
-        XCTAssertTrue(bothStarted, "the notification loop and priming read reached transport startup")
+        let started = await waitUntil { await retiredClient.startCount > 0 }
+        XCTAssertTrue(started)
 
         await service.setEnabled(false)
         await service.setEnabled(true)
         await retiredClient.releaseTransportStarts()
 
-        let oldStartsFinished = await waitUntil { await retiredClient.completedStartCount == 2 }
-        XCTAssertTrue(oldStartsFinished)
+        let oldStartRetired = await waitUntil {
+            guard await retiredClient.completedStartCount == 1 else { return false }
+            return await retiredClient.running == false
+        }
+        XCTAssertTrue(oldStartRetired, "a late startup must stop even if it ignored cancellation")
         let replacementLoaded = await waitUntil {
             if case let .loaded(snapshot) = await service.test_status() {
                 return snapshot.buckets.first?.window(role: "primary")?.percent?.rawValue == 20
@@ -388,6 +555,8 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         XCTAssertTrue(replacementLoaded, "the new generation performs its own priming read")
         let staleRequests = await retiredClient.requestedMethods
         XCTAssertEqual(staleRequests, [], "a cancelled old startup must not spend a read after reactivation")
+        await service.shutdown()
+        withExtendedLifetime(stream) {}
     }
 
     // MARK: - In-flight generation fence
@@ -399,12 +568,12 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        var streamA: AsyncStream<ProviderQuotaStatus>? = await service.subscribe()
+        var streamA: AsyncStream<ProviderQuotaStatus>? = await service.statusStream()
         _ = await waitUntil { await service.test_hasTransport() }
 
         // Read A is in flight when the feature is switched off, which cancels it and clears
         // the registration.
-        async let readA: Void = service.refreshNow()
+        async let readA: Void = service.refresh(.manual)
         try? await Task.sleep(nanoseconds: 60_000_000)
         let generationBefore = await service.test_transportGeneration()
         await service.setEnabled(false)
@@ -415,7 +584,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         await service.setEnabled(true)
         let generationAfter = await service.test_transportGeneration()
         XCTAssertGreaterThan(generationAfter, generationBefore, "teardown fenced the old transport")
-        let streamB = await service.subscribe()
+        let streamB = await service.statusStream()
         _ = streamB
         let bRegistered = await waitUntil { await service.test_hasInFlightRead() }
         XCTAssertTrue(bRegistered, "the restarted transport has a read in flight")
@@ -436,10 +605,10 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        var stream: AsyncStream<ProviderQuotaStatus>? = await service.subscribe()
+        var stream: AsyncStream<ProviderQuotaStatus>? = await service.statusStream()
         _ = await waitUntil { await service.test_hasTransport() }
 
-        async let read: Void = service.refreshNow()
+        async let read: Void = service.refresh(.manual)
         try? await Task.sleep(nanoseconds: 50_000_000)
         await service.setEnabled(false)
         stream = nil
@@ -455,13 +624,13 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
         let loaded = await waitUntil { if case .loaded = await service.test_status() { true } else { false } }
         XCTAssertTrue(loaded)
 
         // The injected clock never advances, so the gap has not elapsed.
-        await service.refreshOnForeground()
+        await service.refresh(.foreground)
         let methods = await client.requestedMethods
         XCTAssertEqual(methods.count, 1, "a foreground trigger inside the gap spends no read")
     }
@@ -473,7 +642,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
 
         let subscribed = await client.waitForSubscription()
@@ -513,7 +682,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
         _ = await client.waitForSubscription()
         let loaded = await waitUntil { if case .loaded = await service.test_status() { true } else { false } }
@@ -542,7 +711,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         )
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
         let firstSubscribed = await firstClient.waitForSubscription()
         XCTAssertTrue(firstSubscribed)
@@ -555,7 +724,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let hasTransport = await service.test_hasTransport()
         XCTAssertFalse(hasTransport, "ended stream releases the sticky client")
 
-        await service.refreshNow()
+        await service.refresh(.manual)
         let secondSubscribed = await secondClient.waitForSubscription()
         XCTAssertTrue(secondSubscribed)
         XCTAssertEqual(clients.value, 2, "recovery creates one fresh isolated client")
@@ -574,7 +743,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         )
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
         let firstSubscribed = await firstClient.waitForSubscription()
         XCTAssertTrue(firstSubscribed)
@@ -586,7 +755,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         XCTAssertTrue(discarded)
 
         clock.advance(by: CodexProviderQuotaService.foregroundRefreshMinimumGap + 1)
-        await service.refreshOnForeground()
+        await service.refresh(.foreground)
 
         let secondSubscribed = await secondClient.waitForSubscription()
         XCTAssertTrue(secondSubscribed, "foreground recovery restores the push stream")
@@ -617,7 +786,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
 
         let collector = StatusCollector()
         let task = Task {
@@ -630,8 +799,8 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         XCTAssertTrue(loaded)
 
         // Re-reading identical values must publish nothing new.
-        await service.refreshNow()
-        await service.refreshNow()
+        await service.refresh(.manual)
+        await service.refresh(.manual)
         try? await Task.sleep(nanoseconds: 200_000_000)
         task.cancel()
 
@@ -681,7 +850,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
         let loaded = await waitUntil { if case .loaded = await service.test_status() { true } else { false } }
         XCTAssertTrue(loaded)
@@ -699,29 +868,36 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, factoryCount) = makeService(client: client)
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
         let firstLoaded = await waitUntil { if case .loaded = await service.test_status() { true } else { false } }
         XCTAssertTrue(firstLoaded)
 
         await service.handleSignOutOrAccountChange()
+        await service.handleManagedAuthenticationEstablished(accountID: "acct-123", authGeneration: 0)
+        let staleSignIn = await service.test_hasTransport()
+        XCTAssertFalse(staleSignIn, "the pre-logout fence rejects earlier sign-in before sign-out arrives")
         await service.resumeAfterManagedAuthentication()
+        // The ordered authority stream can be delivered after failed-logout recovery.
+        await service.handleSignOutOrAccountChange(authGeneration: 1)
 
         let resumed = await waitUntil { if case .loaded = await service.test_status() { true } else { false } }
         XCTAssertTrue(resumed)
         XCTAssertEqual(factoryCount(), 2, "resume recreates the isolated client for the live observer")
+        await service.shutdown()
+        withExtendedLifetime(stream) {}
     }
 
     func testEmptyRefreshRetainsPriorReadingAndItsObservationTime() async {
         let client = FakeQuotaClient(response: readResponse(primaryUsedPercent: 42))
         let (service, _) = makeService(client: client)
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         let loaded = await waitUntil { if case .loaded = await service.test_status() { true } else { false } }
         XCTAssertTrue(loaded)
         let before = await service.test_status()
         await client.setResponse([:])
-        await service.refreshNow()
+        await service.refresh(.manual)
         let after = await service.test_status()
         XCTAssertEqual(after, before, "empty response must not erase or freshen the last reading")
         await service.shutdown()
@@ -735,7 +911,7 @@ final class CodexProviderQuotaServiceTests: XCTestCase {
         let (service, _) = makeService(client: client)
 
         await service.setEnabled(true)
-        let stream = await service.subscribe()
+        let stream = await service.statusStream()
         _ = stream
 
         let failed = await waitUntil {

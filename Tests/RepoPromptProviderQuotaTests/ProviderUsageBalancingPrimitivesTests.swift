@@ -496,22 +496,20 @@ final class ProviderUsageBalancingPrimitivesTests: XCTestCase {
         XCTAssertFalse(refused)
     }
 
-    func testAdvisoryReadBypassesOnlyStartupLatchNotBackoffOrSingleFlight() async {
+    func testAdvisoryReadHonoursPassiveDemandBudgetAndAgeFloor() async {
         let value = reading(10)
+        let later = reading(12, age: -1800)
         let clock = TestClock(instant)
         let reads = Counter()
-        let service = ProviderAccountQuotaService(periodicReads: false, now: { clock.now() }, read: { _ in
+        let service = ProviderAccountQuotaService(policy: .claudeCLI, now: { clock.now() }, read: { _ in
             await reads.increment()
-            return value
+            return await reads.count == 1 ? value : later
         })
         await service.setEnabled(true)
-        let stream = await service.subscribe()
-        var iterator = stream.makeAsyncIterator()
-        while let status = await iterator.next() {
-            if case .loaded = status { break }
-        }
+        let stream = await service.statusStream(.passive)
+        await service.refresh(.manual)
         clock.advance(1800)
-        await service.refreshOnForeground()
+        await service.refresh(.foreground)
         let initial = await reads.count
         XCTAssertEqual(initial, 1)
         await service.refreshForAdvisory { false }
@@ -520,7 +518,11 @@ final class ProviderUsageBalancingPrimitivesTests: XCTestCase {
         await service.refreshForAdvisory { true }
         let admitted = await reads.count
         XCTAssertEqual(admitted, 2)
-        await service.refreshForAdvisory { true }
+        clock.advance(600)
+        await service.refreshForAdvisory {
+            XCTFail("a fresh reading never consults the durable budget")
+            return true
+        }
         let floored = await reads.count
         XCTAssertEqual(floored, 2)
         await service.shutdown()
@@ -534,24 +536,23 @@ final class ProviderUsageBalancingPrimitivesTests: XCTestCase {
         let admission = Gate()
         let manualRead = Gate()
         let reads = Counter()
-        let service = ProviderAccountQuotaService(periodicReads: false, now: { clock.now() }, read: { context in
+        let seeded = Flag()
+        let service = ProviderAccountQuotaService(policy: .claudeCLI, now: { clock.now() }, read: { context in
             await reads.increment()
-            if context.userInitiated { _ = await manualRead.wait()
+            if context.userInitiated, await seeded.isSet { _ = await manualRead.wait()
                 return manualValue
             }
+            await seeded.set()
             return value
         })
         await service.setEnabled(true)
-        let stream = await service.subscribe()
-        var iterator = stream.makeAsyncIterator()
-        while let status = await iterator.next() {
-            if case .loaded = status { break }
-        }
+        let stream = await service.statusStream(.passive)
+        await service.refresh(.manual)
         clock.advance(1800)
         let requestID = UUID()
         let advisory = Task { await service.refreshForAdvisory(requestID: requestID) { await admission.wait() } }
         await admission.started()
-        let manual = Task { await service.refreshNow() }
+        let manual = Task { await service.refresh(.manual) }
         await manualRead.started()
         await service.cancelAdvisoryRefresh(requestID: requestID)
         await admission.release()
@@ -564,6 +565,13 @@ final class ProviderUsageBalancingPrimitivesTests: XCTestCase {
         XCTAssertEqual(count, 2, "Only startup and the still-authorized manual read")
         await service.shutdown()
         withExtendedLifetime(stream) {}
+    }
+
+    private actor Flag {
+        private(set) var isSet = false
+        func set() {
+            isSet = true
+        }
     }
 
     private actor Gate {

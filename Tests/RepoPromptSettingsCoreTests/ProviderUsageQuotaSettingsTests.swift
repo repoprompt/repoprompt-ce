@@ -135,6 +135,35 @@ final class UsageLimitsDisplaySettingsTests: XCTestCase {
         }
     }
 
+    func testExistingUsageGrantsDoNotAuthorizePeriodicReads() throws {
+        let old = try JSONDecoder().decode(AgentMode.self, from: Data(#"""
+        {"antigravityUsageQuotaEnabled":true,"antigravityBalancingRefreshEnabled":true,
+         "claudeCLIUsageGrant":{"credentialProfileID":"/profile","grantedAt":0,"consentVersion":1}}
+        """#.utf8))
+        XCTAssertEqual(old.antigravityUsageQuotaEnabled, true)
+        XCTAssertNil(old.antigravityUsageAutomaticRefresh)
+        var grant = try XCTUnwrap(old.claudeCLIUsageGrant)
+        XCTAssertTrue(grant.isReady)
+        XCTAssertTrue(grant.applies(toProfileID: "/profile"))
+        XCTAssertNil(grant.automaticRefresh)
+        try withStore { store, fileStore in
+            store.setAntigravityUsageQuotaEnabled(true)
+            store.setAntigravityBalancingRefreshEnabled(true)
+            XCTAssertFalse(store.antigravityUsageAutomaticRefresh())
+            store.setAntigravityUsageQuotaEnabled(true, automaticRefresh: true)
+            grant.automaticRefresh = true
+            store.setClaudeCLIUsageGrant(grant)
+            let saved = try XCTUnwrap(fileStore.load().scalarPreferences?.agentMode)
+            XCTAssertEqual(saved.antigravityUsageAutomaticRefresh, true)
+            XCTAssertEqual(saved.claudeCLIUsageGrant?.automaticRefresh, true)
+            XCTAssertFalse(grant.applies(toProfileID: "/other"))
+            store.setAntigravityUsageQuotaEnabled(false)
+            XCTAssertNil(try fileStore.load().scalarPreferences?.agentMode?.antigravityUsageAutomaticRefresh)
+            store.setAntigravityUsageQuotaEnabled(true)
+            XCTAssertFalse(store.antigravityUsageAutomaticRefresh())
+        }
+    }
+
     func testCLIConsentIsVersionedAndLegacyConsentDoesNotPopulateIt() throws {
         let grant = ClaudeCLIUsageGrant(credentialProfileID: "/profile", grantedAt: Date())
         let decoded = try JSONDecoder().decode(ClaudeCLIUsageGrant.self, from: JSONEncoder().encode(grant))

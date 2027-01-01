@@ -35,56 +35,74 @@ package enum ProviderQuotaReadError: Error, Equatable {
 
 package struct ProviderQuotaReadContext {
     package let userInitiated: Bool
+    package let isAdvisory: Bool
     package let expectedAccount: ProviderAccountKey?
-    package init(userInitiated: Bool, expectedAccount: ProviderAccountKey? = nil) {
+    package init(userInitiated: Bool, isAdvisory: Bool = false, expectedAccount: ProviderAccountKey? = nil) {
         self.userInitiated = userInitiated
+        self.isAdvisory = isAdvisory
         self.expectedAccount = expectedAccount
     }
 }
 
-/// Reusable snapshot-read coordinator. It owns admission, single-flight, backoff, publication,
-/// and generation fencing; the injected source owns all concrete IO. Automatic reads exist
-/// only during explicit observer demand, at the conservative provider floor.
+// SEARCH-HELPER: snapshot-read provider service, Claude CLI usage, Antigravity CLI usage
+//
+// Reusable snapshot-read provider. It owns admission, single flight, backoff, publication,
+// generation fencing, and its own display cadence; the injected source owns all concrete IO.
+//
+// Lifetime rules:
+//  - Nothing reads unless enabled. Automatic reads need display demand and an active app;
+//    activity and advisory reads need consent and the matching subscriber; manual reads need
+//    only consent.
+//  - A read that started is allowed to finish when demand drops (its result is cached for
+//    the next surface); only invalidation or disabling cancels it. A cancelled read returns
+//    its admission instead of blocking the next attempt for a whole gap.
 package actor ProviderAccountQuotaService: ProviderQuotaObserving {
     package typealias Read = @Sendable (ProviderQuotaReadContext) async throws -> ProviderQuotaSnapshot
+
+    private struct InFlight {
+        let id: UUID
+        let task: Task<Void, Never>
+        let previousAttempt: Date?
+        let advisoryRequestID: UUID?
+    }
+
+    package nonisolated let policy: ProviderUsageRefreshPolicy
     private let read: Read
-    private let now: @Sendable () -> Date
-    private let automaticInterval: TimeInterval
-    private let manualInterval: TimeInterval
-    private let periodicReads: Bool
-    private let manualOnly: Bool
-    private let allowsAdvisoryReads: Bool
     private let cachedRead: (@Sendable () async -> ProviderQuotaSnapshot?)?
-    private var hydration: Task<ProviderQuotaSnapshot?, Never>?
-    private var automaticConsumed = false
+    private let now: @Sendable () -> Date
+
     private var enabled = false
+    package enum DisplayReads: Equatable {
+        case manualOnly
+        case once
+        case automatic
+    }
+
+    private var displayReads: DisplayReads = .automatic
+    private var appActive: Bool
     private var generation: UInt64 = 0
     private var status: ProviderQuotaStatus = .disabled
+    private var published = ProviderUsageUpdate.disabled
     private var snapshot: ProviderQuotaSnapshot?
-    private var observers: [UUID: AsyncStream<ProviderQuotaStatus>.Continuation] = [:]
-    private var inFlight: (id: UUID, task: Task<Void, Never>)?
-    private var lastAttempt: Date?
-    private var blockedUntil: Date?
-    private var failureCount = 0
-    private var cadenceTask: Task<Void, Never>?
+    private var subscribers: [UUID: (demand: ProviderUsageDemand, continuation: AsyncStream<ProviderUsageUpdate>.Continuation)] = [:]
+    private var inFlight: InFlight?
+    private var admission = ProviderUsageAdmission()
+    private var displayLoop = ProviderUsageDisplayLoop()
+    private var hydration: Task<ProviderQuotaSnapshot?, Never>?
+    /// Disk cache is hydrated at most once per generation, so an identity-invalidating failure
+    /// (sign-in, consent, account change) cannot be undone by re-reading the old cache.
+    private var hydratedGeneration: UInt64?
     private var advisoryAdmissionPending: UUID?
-    private var advisoryRead: (requestID: UUID, readID: UUID)?
 
     package init(
-        automaticInterval: TimeInterval = 900,
-        manualInterval: TimeInterval = 60,
-        periodicReads: Bool = true,
-        manualOnly: Bool = false,
-        allowsAdvisoryReads: Bool? = nil,
+        policy: ProviderUsageRefreshPolicy,
+        appActive: Bool = true,
         cachedRead: (@Sendable () async -> ProviderQuotaSnapshot?)? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         read: @escaping Read
     ) {
-        self.automaticInterval = automaticInterval
-        self.manualInterval = manualInterval
-        self.periodicReads = periodicReads
-        self.manualOnly = manualOnly
-        self.allowsAdvisoryReads = allowsAdvisoryReads ?? !manualOnly
+        self.policy = policy
+        self.appActive = appActive
         self.cachedRead = cachedRead
         self.now = now
         self.read = read
@@ -94,243 +112,291 @@ package actor ProviderAccountQuotaService: ProviderQuotaObserving {
         snapshot
     }
 
+    // MARK: - Lifecycle
+
     package func setEnabled(_ enabled: Bool) {
-        guard self.enabled != enabled else { return }
-        self.enabled = enabled
-        invalidate()
-        if enabled, !observers.isEmpty { scheduleAutomaticRead()
-            startCadenceIfNeeded()
+        setEnabled(enabled, displayReads: displayReads)
+    }
+
+    package func setEnabled(_ enabled: Bool, displayReads: DisplayReads) {
+        let changed = self.displayReads != displayReads
+        self.displayReads = displayReads
+        if self.enabled != enabled {
+            self.enabled = enabled
+            invalidate()
+        } else if changed {
+            reconcileDisplayLoop()
         }
     }
 
+    /// Never waits for a read: becoming active schedules the foreground trigger separately.
+    package func setAppActive(_ active: Bool) {
+        guard appActive != active else { return }
+        appActive = active
+        reconcileDisplayLoop()
+        if active { Task { await self.refresh(.foreground) } }
+    }
+
+    /// Account/profile change or reconnect: discard everything and start over.
     package func invalidate() {
         generation &+= 1
         advisoryAdmissionPending = nil
-        advisoryRead = nil
         hydration?.cancel()
         hydration = nil
-        automaticConsumed = false
-        cadenceTask?.cancel()
-        cadenceTask = nil
         inFlight?.task.cancel()
         inFlight = nil
         snapshot = nil
-        lastAttempt = nil
-        blockedUntil = nil
-        failureCount = 0
-        publish(enabled ? .idle : .disabled)
-        if enabled, !observers.isEmpty { scheduleAutomaticRead()
-            startCadenceIfNeeded()
-        }
+        admission.reset()
+        status = enabled ? .idle : .disabled
+        publish()
+        displayLoop.stop()
+        reconcileDisplayLoop()
     }
 
     package func shutdown() {
         setEnabled(false)
     }
 
-    package func subscribe() -> AsyncStream<ProviderQuotaStatus> {
+    package func subscribe(_ demand: ProviderUsageDemand) -> AsyncStream<ProviderUsageUpdate> {
         let id = UUID()
-        let (stream, continuation) = AsyncStream<ProviderQuotaStatus>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        observers[id] = continuation
-        continuation.yield(status)
-        continuation.onTermination = { [weak self] _ in Task { await self?.removeObserver(id) } }
-        if enabled { scheduleAutomaticRead()
-            startCadenceIfNeeded()
+        let (stream, continuation) = AsyncStream<ProviderUsageUpdate>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        subscribers[id] = (demand, continuation)
+        continuation.yield(published)
+        continuation.onTermination = { [weak self] _ in Task { await self?.removeSubscriber(id) } }
+        if snapshot == nil, enabled {
+            Task { await self.hydrateIfNeeded() }
         }
+        reconcileDisplayLoop()
         return stream
     }
 
-    private func removeObserver(_ id: UUID) {
-        observers[id] = nil
-        guard observers.isEmpty else { return }
-        generation &+= 1
-        advisoryAdmissionPending = nil
-        advisoryRead = nil
-        hydration?.cancel()
-        hydration = nil
-        cadenceTask?.cancel()
-        cadenceTask = nil
-        inFlight?.task.cancel()
-        inFlight = nil
-        // Preserve cached readings and admission gates across brief view/window transitions.
-        publish(snapshot.map(ProviderQuotaStatus.loaded) ?? (enabled ? .idle : .disabled))
+    private func removeSubscriber(_ id: UUID) {
+        subscribers[id] = nil
+        reconcileDisplayLoop()
+        // Deliberately no read cancellation: a started read finishes and is cached.
     }
 
-    private func scheduleAutomaticRead() {
-        guard !manualOnly else { return }
-        Task { await performRead(userInitiated: false) }
+    private var hasDisplayDemand: Bool {
+        subscribers.values.contains { $0.demand == .display }
     }
 
-    private func startCadenceIfNeeded() {
-        guard !manualOnly, periodicReads, cadenceTask == nil, enabled, !observers.isEmpty else { return }
-        cadenceTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let delay = await self?.automaticReadDelay() else { return }
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                guard !Task.isCancelled, let self else { return }
-                await performRead(userInitiated: false)
-            }
+    private var displayCadenceAllowed: Bool {
+        guard enabled, hasDisplayDemand, appActive else { return false }
+        switch displayReads {
+        case .manualOnly: return false
+        case .once: return admission.lastAttempt == nil
+        case .automatic: return true
         }
     }
 
-    private func automaticReadDelay() -> TimeInterval {
-        Self.nextAutomaticDelay(lastAttempt: lastAttempt, blockedUntil: blockedUntil, now: now(), interval: automaticInterval)
+    private func allows(_ trigger: ProviderUsageRefreshTrigger) -> Bool {
+        switch trigger {
+        case .manual: enabled
+        case .display: displayCadenceAllowed
+        case .foreground, .activity: displayReads == .automatic && displayCadenceAllowed
+        }
     }
 
-    /// Schedule against the admission deadline, not a second independently-started interval.
-    /// A slightly early tick sleeps only the remaining gap rather than skipping a whole cycle.
-    /// The 15-minute read floor is preserved, not weakened to compensate for timer ordering.
-    package nonisolated static func nextAutomaticDelay(lastAttempt: Date?, blockedUntil: Date?, now: Date, interval: TimeInterval) -> TimeInterval {
-        var deadline = lastAttempt?.addingTimeInterval(interval) ?? now.addingTimeInterval(interval)
-        if let blockedUntil { deadline = max(deadline, blockedUntil) }
-        return max(1, deadline.timeIntervalSince(now))
+    private func reconcileDisplayLoop() {
+        if displayCadenceAllowed {
+            displayLoop.start(interval: policy.evaluationInterval) { [weak self] in
+                guard let self else { return false }
+                await refresh(.display)
+                return true
+            }
+        } else {
+            displayLoop.stop()
+        }
     }
 
-    package func refreshNow() async {
-        await performRead(userInitiated: true)
-    }
+    // MARK: - Triggers
 
-    package func refreshOnForeground() async {
-        await performRead(userInitiated: false)
-    }
-
-    /// Display-driven refresh of a reading the caller judged stale. It is the only automatic
-    /// trigger allowed past the one-startup-read latch of a `periodicReads: false` source, and
-    /// it keeps every other automatic gate: live observer, single flight (joins an in-flight
-    /// read), failure backoff, and the `automaticInterval` gap since the last attempt of any
-    /// kind (15 minutes by default).
-    package func refreshAutomatically(didStart: (@Sendable () async -> Void)?) async {
-        await performRead(userInitiated: false, bypassStartupLatch: true, didStart: didStart)
-    }
-
-    /// Activity-driven refresh, independent of the one-startup-read latch. Admission is
-    /// durable and provided by the consumer; ordinary single-flight/backoff still wins.
-    package func refreshForAdvisory(requestID: UUID = UUID(), admission: @Sendable () async -> Bool) async {
-        guard allowsAdvisoryReads, enabled, !observers.isEmpty, inFlight == nil, advisoryAdmissionPending == nil,
-              blockedUntil.map({ now() >= $0 }) ?? true,
-              lastAttempt.map({ now().timeIntervalSince($0) >= automaticInterval }) ?? true else { return }
+    package func refresh(_ trigger: ProviderUsageRefreshTrigger) async {
+        guard allows(trigger), !Task.isCancelled else { return }
         let expected = generation
+        await hydrateIfNeeded()
+        guard generation == expected, allows(trigger), !Task.isCancelled else { return }
+        let currentTime = now()
+        switch trigger {
+        case .display:
+            guard inFlight == nil,
+                  ProviderUsageDisplayCadence.refreshDue(for: snapshot, policy: policy, now: currentTime) <= currentTime
+            else { return }
+        case .foreground:
+            if let snapshot,
+               currentTime.timeIntervalSince(ProviderUsageDisplayCadence.newestObservation(in: snapshot)) < policy.automaticMinimumGap
+            { return }
+        case .manual, .activity: break
+        }
+        await performRead(trigger)
+    }
+
+    /// Router-advisory refresh. Admission is durable and provided by the consumer (budget);
+    /// the provider's own gates and single flight still win.
+    package func refreshForAdvisory(requestID: UUID = UUID(), admission budget: @Sendable () async -> Bool) async {
+        // Hydrate first, so a fresh cached reading never spends durable budget.
+        let expected = generation
+        await hydrateIfNeeded()
+        guard generation == expected, !Task.isCancelled,
+              advisoryAllowed(), advisoryAdmissionPending == nil else { return }
         advisoryAdmissionPending = requestID
-        let admitted = await admission()
+        let admitted = await budget()
         guard advisoryAdmissionPending == requestID else { return }
         advisoryAdmissionPending = nil
-        guard admitted, generation == expected, !Task.isCancelled else { return }
-        await performRead(userInitiated: false, advisoryRequestID: requestID)
+        guard admitted, generation == expected, !Task.isCancelled, advisoryAllowed() else { return }
+        await performRead(.display, advisoryRequestID: requestID)
+    }
+
+    private func advisoryAllowed() -> Bool {
+        guard enabled, !subscribers.isEmpty, inFlight == nil,
+              admission.permits(.display, now: now(), policy: policy) else { return false }
+        if let snapshot, now().timeIntervalSince(ProviderUsageDisplayCadence.newestObservation(in: snapshot)) < policy.advisoryMinimumAge {
+            return false
+        }
+        return true
     }
 
     package func cancelAdvisoryRefresh(requestID: UUID) {
         if advisoryAdmissionPending == requestID { advisoryAdmissionPending = nil }
-        guard let advisoryRead, advisoryRead.requestID == requestID, inFlight?.id == advisoryRead.readID else { return }
+        guard let current = inFlight, current.advisoryRequestID == requestID else { return }
+        // Fences the read only; the identity is unchanged, so the cache stays hydrated-once.
+        let wasHydrated = hydratedGeneration == generation
         generation &+= 1
-        inFlight?.task.cancel()
-        inFlight = nil
-        self.advisoryRead = nil
-        publish(snapshot.map(ProviderQuotaStatus.loaded) ?? (enabled ? .idle : .disabled))
+        if wasHydrated { hydratedGeneration = generation }
+        current.task.cancel()
+        retire(current)
     }
 
+    /// A read that ended without a result (cancelled or fenced out): give its admission back
+    /// and never leave a reading-less surface stuck in `.loading`.
+    private func retire(_ current: InFlight) {
+        guard inFlight?.id == current.id else { return }
+        admission.cancel(restoring: current.previousAttempt)
+        inFlight = nil
+        if case .loading = status, snapshot == nil { status = enabled ? .idle : .disabled }
+        publish()
+    }
+
+    private func readCancelled(id: UUID) {
+        guard let current = inFlight, current.id == id else { return }
+        retire(current)
+    }
+
+    // MARK: - Reads
+
     private func hydrateIfNeeded() async {
-        guard enabled, !observers.isEmpty, snapshot == nil, let cachedRead else { return }
+        guard enabled, snapshot == nil, hydratedGeneration != generation, let cachedRead else { return }
         let expected = generation
         let task: Task<ProviderQuotaSnapshot?, Never>
-        if let hydration { task = hydration }
-        else {
+        if let hydration { task = hydration } else {
             task = Task { await cachedRead() }
             hydration = task
         }
         let value = await task.value
-        guard generation == expected, enabled, !observers.isEmpty, !Task.isCancelled else { return }
+        guard generation == expected else { return }
         hydration = nil
+        hydratedGeneration = expected
+        guard enabled else { return }
         if snapshot == nil, let value, value.source != .claudeSDKEvent {
             snapshot = value
-            publish(.loaded(value))
+            status = .loaded(value)
+            publish()
+            reconcileDisplayLoop()
         }
     }
 
-    private func performRead(
-        userInitiated: Bool,
-        advisoryRequestID: UUID? = nil,
-        bypassStartupLatch: Bool = false,
-        didStart: (@Sendable () async -> Void)? = nil
-    ) async {
-        guard userInitiated || !manualOnly || (advisoryRequestID != nil && allowsAdvisoryReads) else { return }
-        await hydrateIfNeeded()
-        guard enabled, !observers.isEmpty, !Task.isCancelled else { return }
-        if !userInitiated, advisoryRequestID == nil, !bypassStartupLatch, !periodicReads, automaticConsumed { return }
-        if let inFlight { await inFlight.task.value
+    private func performRead(_ trigger: ProviderUsageRefreshTrigger, advisoryRequestID: UUID? = nil) async {
+        // Only an explicitly budgeted routing read may proceed without visible demand.
+        guard !Task.isCancelled, advisoryRequestID == nil ? allows(trigger) : advisoryAllowed() else { return }
+        if let inFlight {
+            // Single flight: join instead of duplicating.
+            await inFlight.task.value
             return
         }
         let currentTime = now()
-        if let blockedUntil, currentTime < blockedUntil { return }
-        let interval = userInitiated ? manualInterval : automaticInterval
-        if let lastAttempt, currentTime.timeIntervalSince(lastAttempt) < interval { return }
-        lastAttempt = currentTime
-        if snapshot == nil { publish(.loading) }
-        let expectedGeneration = generation
+        guard admission.permits(trigger, now: currentTime, policy: policy) else { return }
+        let previousAttempt = admission.begin(at: currentTime)
+        let expected = generation
         let id = UUID()
-        advisoryRead = advisoryRequestID.map { (requestID: $0, readID: id) }
-        let expectedAccount = snapshot?.accountKey
+        let context = ProviderQuotaReadContext(
+            userInitiated: trigger == .manual,
+            isAdvisory: advisoryRequestID != nil,
+            expectedAccount: snapshot?.accountKey
+        )
         let task = Task { [weak self, read] in
             do {
-                let value = try await read(ProviderQuotaReadContext(userInitiated: userInitiated, expectedAccount: expectedAccount))
+                let value = try await read(context)
                 try Task.checkCancellation()
-                await self?.finish(value, generation: expectedGeneration)
+                await self?.finish(value, id: id, generation: expected)
             } catch is CancellationError {
-                // Cancellation is teardown, not evidence of provider failure.
+                // Teardown, not evidence of provider failure.
+                await self?.readCancelled(id: id)
             } catch {
-                await self?.fail(error as? ProviderQuotaReadError ?? .transport, generation: expectedGeneration)
+                await self?.fail(error as? ProviderQuotaReadError ?? .transport, id: id, generation: expected)
             }
         }
-        inFlight = (id, task)
-        // Registered as in flight first, so a reentrant caller during this hop joins it.
-        await didStart?()
+        inFlight = InFlight(id: id, task: task, previousAttempt: previousAttempt, advisoryRequestID: advisoryRequestID)
+        if snapshot == nil { status = .loading }
+        publish()
         await task.value
-        if inFlight?.id == id { inFlight = nil }
+        // Still registered: the result was fenced out (generation changed) or never arrived.
+        if let current = inFlight, current.id == id { retire(current) }
     }
 
-    private func finish(_ value: ProviderQuotaSnapshot, generation expected: UInt64) {
-        guard enabled, generation == expected, !observers.isEmpty else { return }
-        // Account reads are full replacements. Never merge different profiles/accounts or SDK telemetry.
+    private func finish(_ value: ProviderQuotaSnapshot, id: UUID, generation expected: UInt64) {
+        guard enabled, generation == expected, inFlight?.id == id else { return }
+        // Account reads are full replacements. Never merge profiles/accounts or SDK telemetry.
         guard value.source != .claudeSDKEvent else {
-            fail(.invalidResponse, generation: expected)
+            fail(.invalidResponse, id: id, generation: expected)
             return
         }
-        if !periodicReads { automaticConsumed = true }
         snapshot = value
-        failureCount = 0
-        blockedUntil = nil
-        // Concrete IO has completed. Release admission before publishing a terminal status,
-        // so a subscriber's next explicit action cannot coalesce with a finished request.
+        admission.succeed()
+        // Release single flight before publishing, so a subscriber's next explicit action
+        // cannot coalesce with a finished request.
         inFlight = nil
-        advisoryRead = nil
-        publish(.loaded(value))
+        status = .loaded(value)
+        publish()
+        reconcileDisplayLoop()
     }
 
-    private func fail(_ error: ProviderQuotaReadError, generation expected: UInt64) {
-        guard enabled, generation == expected, !observers.isEmpty else { return }
-        if !periodicReads { automaticConsumed = true }
-        failureCount = min(failureCount + 1, 6)
-        let fallback = now().addingTimeInterval(min(60 * pow(2, Double(failureCount - 1)), 1800))
-        switch error {
-        case let .rateLimited(until): blockedUntil = max(until, fallback)
-        case let .accountInvalidated(retryAt): blockedUntil = max(retryAt ?? fallback, fallback)
-        default: blockedUntil = fallback
-        }
+    private func fail(_ error: ProviderQuotaReadError, id: UUID, generation expected: UInt64) {
+        guard enabled, generation == expected, inFlight?.id == id else { return }
+        admission.fail(error, now: now(), policy: policy)
         switch error {
         case .signInRequired, .insufficientScope, .needsConsent, .accountInvalidated,
              .antigravityCLIUnavailable, .antigravityCLILaunchFailed, .antigravityUsageUnsupported, .antigravityUsageNotReported:
+            // A CLI account switch is indistinguishable from missing anonymous limits.
+            // Never forward the previous account's reading to display or balancing.
             snapshot = nil
         default: break
         }
         inFlight = nil
-        advisoryRead = nil
-        publish(.failed(reason: error.message, previous: snapshot))
+        status = .failed(reason: error.message, previous: snapshot)
+        publish()
+        reconcileDisplayLoop()
     }
 
-    private func publish(_ value: ProviderQuotaStatus) {
-        guard status != value else { return }
-        status = value
-        for observer in observers.values {
-            observer.yield(value)
+    private func publish() {
+        let next = ProviderUsageUpdate(status: status, isReading: inFlight != nil)
+        guard next != published else { return }
+        published = next
+        for subscriber in subscribers.values {
+            subscriber.continuation.yield(next)
         }
     }
+
+    #if DEBUG
+        func test_subscriberCount() -> Int {
+            subscribers.count
+        }
+
+        func test_isDisplayLoopRunning() -> Bool {
+            displayLoop.isRunning
+        }
+
+        func test_admission() -> ProviderUsageAdmission {
+            admission
+        }
+    #endif
 }

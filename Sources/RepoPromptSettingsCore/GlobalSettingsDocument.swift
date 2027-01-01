@@ -28,12 +28,18 @@ package struct ClaudeCLIUsageGrant: Codable, Equatable {
     package let consentVersion: Int
     /// Older connected grants remain readable; a new deferred setup explicitly stores false.
     package var setupCompleted: Bool?
+    /// An absent grant retains the original single check when usage first appears.
+    package var automaticRefresh: Bool?
 
-    package init(credentialProfileID: String, grantedAt: Date, consentVersion: Int = 1, setupCompleted: Bool = true) {
+    package init(
+        credentialProfileID: String, grantedAt: Date, consentVersion: Int = 1,
+        setupCompleted: Bool = true, automaticRefresh: Bool? = nil
+    ) {
         self.credentialProfileID = credentialProfileID
         self.grantedAt = grantedAt
         self.consentVersion = consentVersion
         self.setupCompleted = setupCompleted
+        self.automaticRefresh = automaticRefresh
     }
 
     package var isReady: Bool {
@@ -1172,6 +1178,8 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var codexUsageQuotaEnabled: Bool?
         /// Allows explicit Antigravity CLI usage reads, never background collection.
         package var antigravityUsageQuotaEnabled: Bool?
+        /// Opt-in to on-screen refresh. Neither manual nor balancing consent implies this.
+        package var antigravityUsageAutomaticRefresh: Bool?
         /// Legacy name. Gates passive Claude run rate-limit telemetry only; it never authorizes
         /// an account usage read and is never migrated into `claudeAccountUsageGrant`.
         package var claudeUsageQuotaEnabled: Bool?

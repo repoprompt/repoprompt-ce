@@ -943,6 +943,7 @@ extension AgentModeViewModel {
     }
 
     func notifyAgentTurnComplete(for session: TabSession) {
+        onAgentTurnCompleted?(session.selectedAgent)
         guard let state = attentionNotificationState(for: session, includeInteraction: false) else { return }
         NotificationService.shared.agentNotifications.postTurnOutcome(
             .completed(preview: latestAssistantPreviewText(in: session)),

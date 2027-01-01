@@ -6,7 +6,9 @@ import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 
 /// Independent routing leases. Consent belongs to composition, never to observers.
-/// Decisions read memory only; coalesced acquisition starts after routing activity.
+/// Decisions read memory only; leases are passive (they never drive a provider's display
+/// cadence), and coalesced acquisition starts only after routing activity, under each
+/// provider's own policy plus durable CLI budgets.
 @MainActor
 final class ProviderUsageRoutingObservation {
     private let settings: GlobalSettingsStore
@@ -134,21 +136,18 @@ final class ProviderUsageRoutingObservation {
         }
         guard codexLease == nil else { return }
         codexLease = Task { [weak self, codex, accountID] in
-            for await status in await codex.subscribe() {
+            for await update in await codex.subscribe(.passive) {
                 guard !Task.isCancelled, let self else { return }
                 // A new transport may coalesce the sign-out event into a loading event.
                 // Check the service again after suspension before publishing an anonymous reading.
-                guard let value = Self.snapshot(status) else {
+                guard let value = update.status.snapshot else {
                     advisor.update(nil, provider: AgentProviderKind.codexExec.rawValue)
                     continue
                 }
                 let currentID = await accountID()
                 let latest = await codex.latestSnapshot()
                 guard !Task.isCancelled, active, settings.codexUsageQuotaEnabled() else { continue }
-                // The Codex quota service owns its non-agent app-server transport and already
-                // discards snapshots on sign-out or account switches. Requiring a non-nil managed
-                // `accountID` caused startup races and permanent drops when `account/read` omitted
-                // `accountId`. Fail closed only when both sides report conflicting non-nil IDs.
+                // Fail closed only when both sides report conflicting non-nil IDs.
                 let attributed: Bool = if latest == value, value.accountKey.lineage == .codexFirstParty {
                     if let snapshotID = value.accountKey.opaqueAccountID, let currentID {
                         snapshotID.utf8.elementsEqual(currentID.utf8)
@@ -179,10 +178,10 @@ final class ProviderUsageRoutingObservation {
         profile = currentProfile
         guard claudeLease == nil else { return }
         claudeLease = Task { [weak self, claude] in
-            for await status in await claude.subscribe() {
+            for await update in await claude.subscribe(.passive) {
                 guard !Task.isCancelled, let self else { return }
-                if case .loading = status { continue }
-                let value = Self.snapshot(status)
+                if case .loading = update.status { continue }
+                let value = update.status.snapshot
                 let grant = settings.claudeCLIUsageGrant()
                 guard active, profile == currentProfile, grant?.isReady == true,
                       grant?.applies(toProfileID: currentProfile) == true, profileProvider() == currentProfile else { continue }
@@ -201,10 +200,10 @@ final class ProviderUsageRoutingObservation {
         }
         guard antigravityLease == nil else { return }
         antigravityLease = Task { [weak self, antigravity] in
-            for await status in await antigravity.subscribe() {
+            for await update in await antigravity.subscribe(.passive) {
                 guard !Task.isCancelled, let self else { return }
-                if case .loading = status { continue }
-                let value = Self.snapshot(status)
+                if case .loading = update.status { continue }
+                let value = update.status.snapshot
                 guard !Task.isCancelled, active, settings.antigravityUsageQuotaEnabled(),
                       sharesAntigravityRuntime()
                 else {
@@ -230,21 +229,13 @@ final class ProviderUsageRoutingObservation {
         let expected = generation
         let id = UUID()
         claudeRefreshID = id
+        let policy = claude.policy
         claudeRefreshTask = Task { [weak self, claude, claudeBudget] in
-            let cached = await claude.latestSnapshot()
-            guard !Task.isCancelled, let self, generation == expected, claudeBackgroundPermitted else { return }
-            if let cached,
-               cached.accountKey.credentialProfileID == profile,
-               Date().timeIntervalSince(cached.observedAt) < 1800
-            {
-                claudeRefreshTask = nil
-                claudeRefreshID = nil
-                return
-            }
             await claude.refreshForAdvisory(requestID: id) {
                 guard !Task.isCancelled else { return false }
-                return await claudeBudget.reserve(profile: profile, minimumGap: 1800, dailyLimit: 12)
+                return await claudeBudget.reserve(profile: profile, minimumGap: policy.advisoryMinimumAge, dailyLimit: policy.advisoryDailyLimit)
             }
+            guard let self else { return }
             if generation == expected {
                 claudeRefreshTask = nil
                 claudeRefreshID = nil
@@ -257,30 +248,17 @@ final class ProviderUsageRoutingObservation {
         let expected = generation
         let id = UUID()
         antigravityRefreshID = id
+        let policy = antigravity.policy
         antigravityRefreshTask = Task { [weak self, antigravity, antigravityBudget] in
-            let cached = await antigravity.latestSnapshot()
-            guard !Task.isCancelled, let self, generation == expected, antigravityBackgroundPermitted else { return }
-            if let cached, Date().timeIntervalSince(cached.observedAt) < 1800 {
-                antigravityRefreshTask = nil
-                antigravityRefreshID = nil
-                return
-            }
             await antigravity.refreshForAdvisory(requestID: id) {
                 guard !Task.isCancelled else { return false }
-                return await antigravityBudget.reserve(profile: "antigravity-cli", minimumGap: 1800, dailyLimit: 12)
+                return await antigravityBudget.reserve(profile: "antigravity-cli", minimumGap: policy.advisoryMinimumAge, dailyLimit: policy.advisoryDailyLimit)
             }
+            guard let self else { return }
             if generation == expected {
                 antigravityRefreshTask = nil
                 antigravityRefreshID = nil
             }
-        }
-    }
-
-    private static func snapshot(_ status: ProviderQuotaStatus) -> ProviderQuotaSnapshot? {
-        switch status {
-        case let .loaded(value): value
-        case let .failed(_, previous): previous
-        default: nil
         }
     }
 }

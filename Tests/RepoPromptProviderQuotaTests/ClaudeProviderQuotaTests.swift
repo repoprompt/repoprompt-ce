@@ -91,4 +91,36 @@ final class ClaudeProviderQuotaTests: XCTestCase {
         await service.invalidate()
         await service.shutdown()
     }
+
+    func testEachObservedRunReportsItsCompletionOnceAndLateEventsAreIgnored() async throws {
+        let service = ClaudeRunRateLimitTelemetryService()
+        await service.setEnabled(true)
+        let completions = await service.runCompletions()
+        let retiredOptional = await service.beginObservation(credentialProfileID: "profile")
+        let retired = try XCTUnwrap(retiredOptional)
+        let currentOptional = await service.beginObservation(credentialProfileID: "profile")
+        let current = try XCTUnwrap(currentOptional)
+        for lease in [retired, current] {
+            let delivered = expectation(description: "Usage changed")
+            let consumer = Task {
+                for await _ in completions {
+                    delivered.fulfill()
+                    return
+                }
+            }
+            let accepted = await service.endObservation(lease: lease)
+            XCTAssertTrue(accepted)
+            await fulfillment(of: [delivered], timeout: 3)
+            consumer.cancel()
+        }
+        let duplicate = await service.endObservation(lease: current)
+        XCTAssertFalse(duplicate)
+
+        await service.observe(.init(status: .allowed, rateLimitType: "five_hour", utilization: 0.4), lease: current, observedAt: now)
+        let statusStream = await service.subscribe()
+        var statuses = statusStream.makeAsyncIterator()
+        let afterEnd = await statuses.next()
+        XCTAssertEqual(afterEnd, .idle, "events after the run ended are ignored")
+        await service.shutdown()
+    }
 }

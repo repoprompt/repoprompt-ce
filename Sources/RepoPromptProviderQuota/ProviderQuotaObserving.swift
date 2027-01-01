@@ -1,33 +1,58 @@
 import Foundation
 
-/// Shared observation seam. Acquisition remains provider-owned; consumers never need a
-/// conversation, token counter, routing policy, or concrete provider transport.
-package protocol ProviderQuotaObserving: Sendable {
-    func subscribe() async -> AsyncStream<ProviderQuotaStatus>
-    func setEnabled(_ enabled: Bool) async
-    func refreshNow() async
-    func refreshOnForeground() async
-    /// Display-driven refresh for a reading the caller has already judged stale.
-    ///
-    /// Not a user action: implementations apply their automatic admission (minimum gap
-    /// between automatic attempts, failure backoff, single flight) and never bypass it.
-    /// `didStart` runs only when a read is actually admitted, after it is registered as in
-    /// flight, so a surface shows "updating" only for real work and never for a rejected tick.
-    func refreshAutomatically(didStart: (@Sendable () async -> Void)?) async
-    /// Cached, non-acquiring lookup. Implementations must never start IO here.
-    func latestSnapshot() async -> ProviderQuotaSnapshot?
+/// Why a consumer subscribes.
+///
+/// Display demand (a visible pill or Settings pane) lets the provider keep its reading fresh
+/// on its own display cadence while the app is active. Passive demand (routing/balancing)
+/// only observes the shared cache and never schedules acquisition by itself.
+package enum ProviderUsageDemand: Equatable {
+    case display
+    case passive
 }
 
-package extension ProviderQuotaObserving {
-    func latestSnapshot() async -> ProviderQuotaSnapshot? {
-        nil
+/// Every acquisition request names its trigger. The provider's single
+/// `ProviderUsageRefreshPolicy` + `ProviderUsageAdmission` decide whether it spends a read.
+package enum ProviderUsageRefreshTrigger: Equatable {
+    /// Explicit user action. Skips failure backoff; still honours an explicit provider rate
+    /// limit and the short manual spam gap.
+    case manual
+    /// Display cadence. Scheduled by the provider itself while display demand exists.
+    case display
+    /// The app became active or woke from sleep while active.
+    case foreground
+    /// Provider activity that probably changed usage (for example a finished turn or run).
+    case activity
+}
+
+/// One published value: the provider status plus whether a read is in flight, so surfaces
+/// can show "updating" for real work only, whatever triggered it.
+package struct ProviderUsageUpdate: Equatable {
+    package let status: ProviderQuotaStatus
+    package let isReading: Bool
+
+    package init(status: ProviderQuotaStatus, isReading: Bool) {
+        self.status = status
+        self.isReading = isReading
     }
 
-    /// Default: a source without its own automatic gate treats a stale-driven refresh as a
-    /// foreground trigger, which is already bounded by that source's own admission.
-    func refreshAutomatically(didStart _: (@Sendable () async -> Void)?) async {
-        await refreshOnForeground()
-    }
+    package static let disabled = Self(status: .disabled, isReading: false)
+}
+
+/// Shared provider seam. Acquisition, scheduling, admission, caching, and publication are
+/// provider-owned and actor-isolated; consumers only declare demand and triggers, so no
+/// refresh decision ever runs on the main actor.
+package protocol ProviderQuotaObserving: Sendable {
+    /// Subscribe with an explicit demand. The current value is yielded immediately;
+    /// terminating the stream releases the lease.
+    func subscribe(_ demand: ProviderUsageDemand) async -> AsyncStream<ProviderUsageUpdate>
+    /// Acquisition consent. Disabling discards the cache and stops all work.
+    func setEnabled(_ enabled: Bool) async
+    /// App activity. The display cadence runs only while the app is active; becoming active
+    /// is a `.foreground` trigger.
+    func setAppActive(_ active: Bool) async
+    func refresh(_ trigger: ProviderUsageRefreshTrigger) async
+    /// Cached, non-acquiring lookup. Implementations must never start IO here.
+    func latestSnapshot() async -> ProviderQuotaSnapshot?
 }
 
 /// Equality-gated, in-memory status for any quota provider.
@@ -38,4 +63,13 @@ package enum ProviderQuotaStatus: Equatable {
     case loaded(ProviderQuotaSnapshot)
     case unavailable(reason: String)
     case failed(reason: String, previous: ProviderQuotaSnapshot?)
+
+    /// The reading a surface can still show for this status, if any.
+    package var snapshot: ProviderQuotaSnapshot? {
+        switch self {
+        case let .loaded(snapshot): snapshot
+        case let .failed(_, previous): previous
+        default: nil
+        }
+    }
 }

@@ -337,7 +337,7 @@ final class ModelRouterSettingsPersistenceTests: XCTestCase {
     func testRoutingLeasesAreDefaultOffAndRespectSetupAndProfileConsent() throws {
         try withUsageStore { store, file in
             let codex = CodexProviderQuotaService(clientFactory: { UsageNoIOClient() }, accountIDProvider: { nil })
-            let claude = ProviderAccountQuotaService(periodicReads: false, read: { _ in throw ProviderQuotaReadError.needsConsent })
+            let claude = ProviderAccountQuotaService(policy: .claudeCLI, read: { _ in throw ProviderQuotaReadError.needsConsent })
             let advisor = AgentUsageBalancer()
             var currentProfile = "fixture"
             let owner = ProviderUsageRoutingObservation(settings: store, codex: codex, claude: claude, advisor: advisor, accountID: { nil }, profileProvider: { currentProfile }, isAppActive: { false }, budgetURL: file.fileURL.deletingLastPathComponent().appendingPathComponent("budget.json"))
