@@ -186,14 +186,18 @@ package enum AgentToolResultPersistencePolicy {
         }
 
         let execution = toolExecution ?? AgentTranscriptToolNormalizer.toolExecution(for: item, context: context)
-        func executionStatusWord(rawObject: [String: Any]?) -> String {
+        func executionStatusWord(
+            rawObject: [String: Any]?,
+            precomputedBashMetadata: BashToolResultParser.Metadata? = nil
+        ) -> String {
             if normalizedToolName != "bash", let executionStatus = execution?.status, executionStatus != .unknown {
                 return AgentTranscriptToolStatusSemantics.persistedStatusWord(from: executionStatus)
             }
             return derivedStatusWord(
                 normalizedToolName: normalizedToolName, rawResultJSON: rawResultJSON,
                 rawObject: rawObject, executionStatus: execution?.status,
-                toolIsError: item.toolIsError, context: context
+                toolIsError: item.toolIsError, context: context,
+                precomputedBashMetadata: precomputedBashMetadata
             )
         }
         if normalizedToolName == "prompt",
@@ -250,7 +254,7 @@ package enum AgentToolResultPersistencePolicy {
             {
                 return item.toolIsError == true ? "failed" : "completed"
             }
-            return executionStatusWord(rawObject: rawObject)
+            return executionStatusWord(rawObject: rawObject, precomputedBashMetadata: bashMetadata)
         }()
         let status = AgentTranscriptToolStatusSemantics.transcriptStatus(fromNormalizedStatusWord: statusWord)
         let rawOutputObject = rawObject?["rawOutput"] as? [String: Any]
@@ -735,12 +739,28 @@ package enum AgentToolResultPersistencePolicy {
         }
         var sanitizedActivityCount = 0
         for turnIndex in sanitizedTranscript.turns.indices where turnIndex >= reusedTurnCount {
-            sanitizedActivityCount += sanitizeTurn(
+            if purpose == .persistentStorage,
+               let cached = persistedTurnSanitizationCache.lookup(sanitizedTranscript.turns[turnIndex])
+            {
+                sanitizedTranscript.turns[turnIndex] = cached.sanitizedTurn
+                sanitizedActivityCount += cached.sanitizedActivityCount
+                continue
+            }
+            let inputTurn = purpose == .persistentStorage ? sanitizedTranscript.turns[turnIndex] : nil
+            let turnSanitizedCount = sanitizeTurn(
                 &sanitizedTranscript.turns[turnIndex],
                 preservedVisibleToolResultRowIDs: preservedRowIDs,
                 context: context,
                 purpose: purpose
             )
+            sanitizedActivityCount += turnSanitizedCount
+            if let inputTurn {
+                persistedTurnSanitizationCache.store(
+                    inputTurn: inputTurn,
+                    sanitizedTurn: sanitizedTranscript.turns[turnIndex],
+                    sanitizedActivityCount: turnSanitizedCount
+                )
+            }
         }
         return AgentSanitizedTranscriptMetrics(
             transcript: sanitizedTranscript,
@@ -1366,10 +1386,12 @@ package enum AgentToolResultPersistencePolicy {
         rawObject: [String: Any]?,
         executionStatus: AgentTranscriptToolStatus?,
         toolIsError: Bool?,
-        context: AgentToolResultProcessingContext?
+        context: AgentToolResultProcessingContext?,
+        precomputedBashMetadata: BashToolResultParser.Metadata? = nil
     ) -> String {
         if normalizedToolName == "bash" {
-            let metadata = BashToolResultParser.parseMetadata(raw: rawResultJSON, context: context)
+            let metadata = precomputedBashMetadata
+                ?? BashToolResultParser.parseMetadata(raw: rawResultJSON, context: context)
             if let statusWord = AgentTranscriptToolStatusSemantics.normalizedBashStatusWord(
                 metadata: metadata,
                 rawObject: rawObject
@@ -2400,25 +2422,84 @@ package enum AgentToolResultPersistencePolicy {
     }
 
     private static func bashTextStatus(from raw: String?, context: AgentToolResultProcessingContext? = nil) -> String? {
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty
-        else {
+        guard let raw, !raw.isEmpty else {
             return nil
         }
-        let lowered = raw.lowercased()
-        if containsUTF8Literal(lowered, "process running with session id")
-            || containsUTF8Literal(lowered, "\"status\":\"running\"")
-            || containsUTF8Literal(lowered, "\"status\": \"running\"")
+        if containsASCIIFoldedUTF8Literal(raw, "process running with session id")
+            || containsASCIIFoldedUTF8Literal(raw, "\"status\":\"running\"")
+            || containsASCIIFoldedUTF8Literal(raw, "\"status\": \"running\"")
         {
             return "running"
         }
         if let exitCode = bashTextExitCode(from: raw, context: context) {
             return exitCode == 0 ? "success" : "failed"
         }
-        if containsUTF8Literal(lowered, "stdin is closed for this session") {
+        if containsASCIIFoldedUTF8Literal(raw, "stdin is closed for this session") {
             return "failed"
         }
         return nil
+    }
+
+    /// Zero-allocation case-insensitive ASCII search over UTF-8 bytes so multi-megabyte
+    /// bash logs never allocate a full `String.lowercased()` copy during sanitization.
+    private static func containsASCIIFoldedUTF8Literal(_ text: String, _ lowercaseASCIINeedle: StaticString) -> Bool {
+        let needleCount = lowercaseASCIINeedle.utf8CodeUnitCount
+        guard needleCount > 0 else { return true }
+        guard text.utf8.count >= needleCount else { return false }
+        let needleBase = lowercaseASCIINeedle.utf8Start
+        let firstNeedle = needleBase[0]
+
+        @inline(__always)
+        func asciiLower(_ byte: UInt8) -> UInt8 {
+            (byte >= 0x41 && byte <= 0x5A) ? (byte | 0x20) : byte
+        }
+
+        if let fastResult = text.utf8.withContiguousStorageIfAvailable({ haystack -> Bool in
+            guard let haystackBase = haystack.baseAddress, haystack.count >= needleCount else { return false }
+            let limit = haystack.count - needleCount
+            var i = 0
+            while i <= limit {
+                if asciiLower(haystackBase[i]) == firstNeedle {
+                    var matched = true
+                    var j = 1
+                    while j < needleCount {
+                        if asciiLower(haystackBase[i + j]) != needleBase[j] {
+                            matched = false
+                            break
+                        }
+                        j += 1
+                    }
+                    if matched { return true }
+                }
+                i += 1
+            }
+            return false
+        }) {
+            return fastResult
+        }
+
+        let utf8 = text.utf8
+        var idx = utf8.startIndex
+        let end = utf8.index(utf8.endIndex, offsetBy: -needleCount)
+        while idx <= end {
+            if asciiLower(utf8[idx]) == firstNeedle {
+                var probe = utf8.index(after: idx)
+                var j = 1
+                var matched = true
+                while j < needleCount {
+                    if asciiLower(utf8[probe]) != needleBase[j] {
+                        matched = false
+                        break
+                    }
+                    probe = utf8.index(after: probe)
+                    j += 1
+                }
+                if matched { return true }
+            }
+            if idx == end { break }
+            idx = utf8.index(after: idx)
+        }
+        return false
     }
 
     private static func captureFirstGroup(
@@ -2544,6 +2625,89 @@ package enum AgentToolResultPersistencePolicy {
             return nil
         }
         return json
+    }
+
+    private static let persistedTurnSanitizationCache = PersistedTurnSanitizationCache()
+
+    /// Bounded LRU cache of persistence-sanitized turns keyed by `turn.id` and verified by
+    /// exact `Equatable` comparison on the input turn. Repeated auto-saves of multi-turn
+    /// sessions reuse already-sanitized historical turns in O(1) while capping retained bytes.
+    private final class PersistedTurnSanitizationCache: @unchecked Sendable {
+        struct CachedTurn {
+            let inputTurn: AgentTranscriptTurn
+            let sanitizedTurn: AgentTranscriptTurn
+            let sanitizedActivityCount: Int
+            var accessSequence: UInt64
+        }
+
+        private let lock = NSLock()
+        private let maxEntries = 64
+        private let maxTurnUTF8Bytes = 131_072
+        private var entries: [UUID: CachedTurn] = [:]
+        private var accessCounter: UInt64 = 0
+
+        func lookup(_ turn: AgentTranscriptTurn) -> (sanitizedTurn: AgentTranscriptTurn, sanitizedActivityCount: Int)? {
+            guard hasToolActivities(turn) else { return nil }
+            lock.lock()
+            defer { lock.unlock() }
+            guard var entry = entries[turn.id], entry.inputTurn == turn else {
+                return nil
+            }
+            accessCounter &+= 1
+            entry.accessSequence = accessCounter
+            entries[turn.id] = entry
+            return (entry.sanitizedTurn, entry.sanitizedActivityCount)
+        }
+
+        func store(
+            inputTurn: AgentTranscriptTurn,
+            sanitizedTurn: AgentTranscriptTurn,
+            sanitizedActivityCount: Int
+        ) {
+            guard hasToolActivities(inputTurn),
+                  estimatedPayloadBytes(inputTurn) <= maxTurnUTF8Bytes
+            else {
+                return
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            accessCounter &+= 1
+            entries[inputTurn.id] = CachedTurn(
+                inputTurn: inputTurn,
+                sanitizedTurn: sanitizedTurn,
+                sanitizedActivityCount: sanitizedActivityCount,
+                accessSequence: accessCounter
+            )
+            if entries.count > maxEntries,
+               let lruID = entries.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key
+            {
+                entries.removeValue(forKey: lruID)
+            }
+        }
+
+        private func hasToolActivities(_ turn: AgentTranscriptTurn) -> Bool {
+            for span in turn.responseSpans {
+                if span.activities.contains(where: { $0.toolExecution != nil || $0.itemKind == .toolCall || $0.itemKind == .toolResult }) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private func estimatedPayloadBytes(_ turn: AgentTranscriptTurn) -> Int {
+            var total = turn.request?.text.utf8.count ?? 0
+            for span in turn.responseSpans {
+                for activity in span.activities {
+                    total += activity.text.utf8.count
+                    total += activity.toolExecution?.argsJSON?.utf8.count ?? 0
+                    total += activity.toolExecution?.resultJSON?.utf8.count ?? 0
+                    if total > maxTurnUTF8Bytes {
+                        return total
+                    }
+                }
+            }
+            return total
+        }
     }
 
     private static func jsonString(from object: [String: Any]) -> String? {

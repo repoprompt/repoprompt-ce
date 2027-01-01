@@ -1000,11 +1000,95 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
         case miss
     }
 
+    /// Exact UTF-8 content key that avoids Swift's Unicode-normalized `String.hash(into:)`
+    /// (`_StringGutsSlice._normalizedHash`) on multi-100KB bash/tool payloads.
+    private struct RawUTF8CacheKey: Hashable {
+        let value: String
+
+        static func trimmed(from raw: String?) -> RawUTF8CacheKey? {
+            guard let raw, !raw.isEmpty else { return nil }
+            let trimmed = fastTrimmed(raw)
+            guard !trimmed.isEmpty else { return nil }
+            return RawUTF8CacheKey(value: trimmed)
+        }
+
+        private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+            byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+        }
+
+        private static func fastTrimmed(_ raw: String) -> String {
+            let utf8 = raw.utf8
+            guard let first = utf8.first, let last = utf8.last else { return raw }
+            if first < 0x80, last < 0x80, !isASCIIWhitespace(first), !isASCIIWhitespace(last) {
+                return raw
+            }
+            if first >= 0x80 || last >= 0x80 {
+                return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            var start = utf8.startIndex
+            while start < utf8.endIndex {
+                let byte = utf8[start]
+                if byte >= 0x80 { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if !isASCIIWhitespace(byte) { break }
+                start = utf8.index(after: start)
+            }
+            guard start < utf8.endIndex else { return "" }
+            var end = utf8.endIndex
+            while end > start {
+                let prev = utf8.index(before: end)
+                let byte = utf8[prev]
+                if byte >= 0x80 { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if !isASCIIWhitespace(byte) { break }
+                end = prev
+            }
+            if start == utf8.startIndex, end == utf8.endIndex {
+                return raw
+            }
+            return String(raw[start ..< end])
+        }
+
+        static func == (lhs: RawUTF8CacheKey, rhs: RawUTF8CacheKey) -> Bool {
+            let lhsCount = lhs.value.utf8.count
+            guard lhsCount == rhs.value.utf8.count else { return false }
+            guard lhsCount > 0 else { return true }
+            if let fastEqual = lhs.value.utf8.withContiguousStorageIfAvailable({ lb -> Bool? in
+                rhs.value.utf8.withContiguousStorageIfAvailable { rb -> Bool in
+                    guard lb.count == rb.count else { return false }
+                    guard let lBase = lb.baseAddress, let rBase = rb.baseAddress else { return lb.isEmpty }
+                    if lBase == rBase { return true }
+                    return memcmp(lBase, rBase, lb.count) == 0
+                }
+            }), let equal = fastEqual {
+                return equal
+            }
+            return lhs.value.utf8.elementsEqual(rhs.value.utf8)
+        }
+
+        func hash(into hasher: inout Hasher) {
+            var copy = value
+            copy.withUTF8 { buffer in
+                let count = buffer.count
+                hasher.combine(count)
+                guard count > 0, let base = buffer.baseAddress else { return }
+                if count <= 4096 {
+                    hasher.combine(bytes: UnsafeRawBufferPointer(start: base, count: count))
+                } else {
+                    // O(1) bounded sample hash for oversized payloads; `==` verifies exact bytes.
+                    let window = 1024
+                    let mid = (count - window) / 2
+                    hasher.combine(bytes: UnsafeRawBufferPointer(start: base, count: window))
+                    hasher.combine(bytes: UnsafeRawBufferPointer(start: base.advanced(by: mid), count: window))
+                    hasher.combine(bytes: UnsafeRawBufferPointer(start: base.advanced(by: count - window), count: window))
+                }
+            }
+        }
+    }
+
     private let lock = NSLock()
-    private var jsonObjectByRaw: [String: JSONCacheValue] = [:]
+    private var jsonObjectByRaw: [RawUTF8CacheKey: JSONCacheValue] = [:]
     private var toolExecutionByItemID: [UUID: AgentTranscriptToolExecution] = [:]
     private var missingToolExecutionItemIDs: Set<UUID> = []
-    private var bashMetadataByRaw: [String: BashToolResultParser.Metadata] = [:]
+    private var bashMetadataByRaw: [RawUTF8CacheKey: BashToolResultParser.Metadata] = [:]
     private struct ToolNameFacts {
         let normalized: String?
         let pathSignal: String?
@@ -1025,18 +1109,18 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
     }
 
     package func jsonObject(from raw: String?) -> [String: Any]? {
-        guard let normalizedRaw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !normalizedRaw.isEmpty
-        else {
+        guard let key = RawUTF8CacheKey.trimmed(from: raw) else {
             return nil
         }
+        let normalizedRaw = key.value
         let byteCount = normalizedRaw.utf8.count
+        let cacheableSize = byteCount <= Self.maxCachedJSONBytes
         lock.lock()
         #if DEBUG || EDIT_FLOW_PERF
             metrics.jsonParseAttemptCount += 1
             metrics.jsonParseByteCount += byteCount
         #endif
-        if let cached = jsonObjectByRaw[normalizedRaw] {
+        if cacheableSize, let cached = jsonObjectByRaw[key] {
             #if DEBUG || EDIT_FLOW_PERF
                 metrics.jsonParseCacheHitCount += 1
             #endif
@@ -1051,7 +1135,7 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
         #if DEBUG || EDIT_FLOW_PERF
             metrics.jsonParseCacheMissCount += 1
         #endif
-        let shouldCache = byteCount <= Self.maxCachedJSONBytes
+        let shouldCache = cacheableSize
             && jsonObjectByRaw.count < Self.maxCachedJSONEntryCount
         lock.unlock()
 
@@ -1063,7 +1147,7 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
                 metrics.jsonParseFailureCount += 1
             #endif
             if shouldCache {
-                jsonObjectByRaw[normalizedRaw] = .missing
+                jsonObjectByRaw[key] = .missing
             }
             lock.unlock()
             return nil
@@ -1074,7 +1158,7 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
             metrics.jsonParseSuccessCount += 1
         #endif
         if shouldCache {
-            jsonObjectByRaw[normalizedRaw] = .parsed(json)
+            jsonObjectByRaw[key] = .parsed(json)
         }
         lock.unlock()
         return json
@@ -1153,10 +1237,9 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
     }
 
     package func bashMetadata(raw: String?, compute: () -> BashToolResultParser.Metadata) -> BashToolResultParser.Metadata {
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmed.isEmpty else { return compute() }
+        guard let key = RawUTF8CacheKey.trimmed(from: raw) else { return compute() }
         lock.lock()
-        if let cached = bashMetadataByRaw[trimmed] {
+        if let cached = bashMetadataByRaw[key] {
             #if DEBUG || EDIT_FLOW_PERF
                 metrics.bashMetadataCacheHitCount += 1
             #endif
@@ -1173,7 +1256,7 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
         if bashMetadataByRaw.count > 255 {
             bashMetadataByRaw.removeAll(keepingCapacity: true)
         }
-        bashMetadataByRaw[trimmed] = value
+        bashMetadataByRaw[key] = value
         lock.unlock()
         return value
     }

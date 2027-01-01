@@ -640,6 +640,137 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertTrue(completed)
     }
 
+    func testPrepareSaveAsyncWithPendingBackgroundRefreshDoesNotSynchronouslyRefreshOnMainActor() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        f.session.pendingDerivedTranscriptRefreshReason = .liveMutation
+        let pendingTask = Task<Void, Never> {
+            _ = try? await Task.sleep(for: .seconds(10))
+        }
+        f.session.derivedTranscriptRefreshTask = pendingTask
+        defer { pendingTask.cancel() }
+
+        var synchronousRefreshCallbacks = 0
+        let preparation = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+            for: f.session,
+            isActiveOwnedForSave: { false },
+            hasDisplayReadersForBackgroundSave: { false },
+            perfRecorder: NoopAgentModePerfRecorder(),
+            diagnosticPresentationID: { "inactive" },
+            admissionIsCurrent: { true },
+            didRefreshDerivedState: { _ in synchronousRefreshCallbacks += 1 }
+        )
+
+        let saved = try XCTUnwrap(preparation)
+        XCTAssertEqual(synchronousRefreshCallbacks, 0, "Background prepareSaveAsync must not synchronously refresh on MainActor")
+        XCTAssertFalse(pendingTask.isCancelled, "Background prepareSaveAsync must not cancel an in-flight background refresh task")
+        XCTAssertEqual(saved.snapshot.canonicalVisibleRowCount, 2)
+        XCTAssertEqual(saved.snapshot.transcript.turns.count, 1)
+    }
+
+    func testEvictDisplayProjectionsPreservesCanonicalStateAndAllowsOffMainRecovery() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let reader = f.scope.presentation.observeTranscriptChanges(for: f.session) {}
+        defer { reader.cancel() }
+
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(
+            for: f.session,
+            reason: .manualRefresh,
+            buildDisplayProjection: true
+        )
+        let originalTranscript = f.session.transcript
+        let originalCounts = f.session.transcriptProjectionCounts
+        let originalAnalytics = f.session.transcriptAnalyticsSnapshot
+        XCTAssertFalse(f.session.workingTranscriptProjection.workingBlocks.isEmpty)
+        XCTAssertNotNil(f.session.displayProjectionSyncState)
+
+        f.session.evictDisplayProjections()
+        XCTAssertTrue(f.session.workingTranscriptProjection.workingBlocks.isEmpty)
+        XCTAssertTrue(f.session.baseTranscriptProjection.workingBlocks.isEmpty)
+        XCTAssertNil(f.session.displayProjectionSyncState)
+        XCTAssertNil(f.session.displayProjectionTranscriptRevision)
+        XCTAssertEqual(f.session.transcript, originalTranscript)
+        XCTAssertEqual(f.session.transcriptProjectionCounts, originalCounts)
+        XCTAssertEqual(f.session.transcriptAnalyticsSnapshot, originalAnalytics)
+
+        XCTAssertTrue(f.scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(for: f.session, reason: .liveMutation))
+        if let task = f.session.derivedTranscriptRefreshTask {
+            await task.value
+        }
+        XCTAssertFalse(f.session.workingTranscriptProjection.workingBlocks.isEmpty)
+        XCTAssertNotNil(f.session.displayProjectionSyncState)
+    }
+
+    func testBashMetadataRawUTF8CacheKeyAndPersistedTurnSanitizationCacheParity() throws {
+        let context = AgentToolResultProcessingContext(cachesToolExecutions: false)
+        let padding = String(repeating: "a", count: 2200)
+        let payloadA = padding + "X" + padding
+        let payloadB = padding + "Y" + padding
+        XCTAssertGreaterThan(payloadA.utf8.count, 4096)
+
+        var calls = 0
+        let firstA = context.bashMetadata(raw: "  \(payloadA)\n") {
+            calls += 1
+            return BashToolResultParser.Metadata(isRunning: false, statusWord: "success", exitCode: 0, processID: "pid-A", isSummaryOnly: false)
+        }
+        let cachedA = context.bashMetadata(raw: payloadA) {
+            calls += 1
+            return BashToolResultParser.Metadata(isRunning: true, statusWord: "running", exitCode: 99, processID: "wrong", isSummaryOnly: false)
+        }
+        let firstB = context.bashMetadata(raw: payloadB) {
+            calls += 1
+            return BashToolResultParser.Metadata(isRunning: false, statusWord: "failed", exitCode: 1, processID: "pid-B", isSummaryOnly: false)
+        }
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(firstA.processID, "pid-A")
+        XCTAssertEqual(cachedA.processID, "pid-A")
+        XCTAssertEqual(firstB.processID, "pid-B")
+
+        let bashItem = AgentChatItem.toolResult(
+            name: "bash",
+            invocationID: UUID(),
+            resultJSON: "Process running with session id proc-123\n" + String(repeating: "log line\n", count: 50),
+            isError: false,
+            sequenceIndex: 1
+        )
+        let singlePassContext = AgentToolResultProcessingContext(cachesToolExecutions: false)
+        let sanitized = try XCTUnwrap(
+            AgentToolResultPersistencePolicy.sanitizedToolResult(for: bashItem, context: singlePassContext)
+        )
+        XCTAssertEqual(sanitized.transcriptStatus, .running)
+        XCTAssertEqual(sanitized.processID, "proc-123")
+        #if DEBUG || EDIT_FLOW_PERF
+            let metrics = singlePassContext.snapshotMetrics()
+            XCTAssertEqual(metrics.bashMetadataCacheMissCount, 1, "Bash metadata should parse at most once per payload")
+            XCTAssertLessThanOrEqual(metrics.bashMetadataCacheHitCount, 2, "derivedStatusWord must reuse precomputed bash metadata")
+        #endif
+
+        // Persistence turn sanitization cache must match repeat calls and invalidate on same-ID turn edits.
+        let callID = UUID()
+        let baseItems: [AgentChatItem] = [
+            .user("Run bash", sequenceIndex: 0),
+            .toolCall(name: "bash", invocationID: callID, argsJSON: #"{"command":"echo hi"}"#, sequenceIndex: 1),
+            .toolResult(name: "bash", invocationID: callID, resultJSON: "Process completed with exit code 0\nhi", isError: false, sequenceIndex: 2),
+            .assistant("Done.", sequenceIndex: 3)
+        ]
+        let transcript = AgentTranscriptIO.buildTranscript(from: baseItems, terminalState: .completed, nextSequenceIndex: 4, compact: false)
+        let pass1 = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistenceWithMetrics(transcript)
+        let pass2 = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistenceWithMetrics(transcript)
+        XCTAssertEqual(pass1.transcript, pass2.transcript)
+        XCTAssertEqual(pass1.sanitizedActivityCount, pass2.sanitizedActivityCount)
+
+        // Mutating the same turn ID must miss the cache and reflect the new exit status.
+        var mutated = transcript
+        mutated.turns[0].responseSpans[0].activities[1].text = "Process completed with exit code 1\nboom"
+        mutated.turns[0].responseSpans[0].activities[1].toolExecution?.resultJSON = "Process completed with exit code 1\nboom"
+        mutated.turns[0].responseSpans[0].activities[1].toolExecution?.exitCode = nil
+        mutated.turns[0].responseSpans[0].activities[1].toolExecution?.status = .failed
+        let pass3 = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistenceWithMetrics(mutated)
+        XCTAssertNotEqual(pass3.transcript, pass1.transcript)
+        XCTAssertEqual(pass3.transcript.turns[0].responseSpans[0].activities[1].toolExecution?.exitCode, 1)
+    }
+
     @MainActor
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9SaveRuntime-\(UUID())")

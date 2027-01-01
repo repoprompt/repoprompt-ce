@@ -575,6 +575,27 @@ extension AgentModeViewModel {
         refreshAutoEditPermissionGuidanceForActiveSession(syncUI: false)
         updateDynamicModelPolling()
         syncAllActiveUIState(tabID: session.tabID)
+        evictInactiveDisplayProjections(retainingActiveTabID: session.tabID)
+    }
+
+    /// Keeps display-only transcript projections warm for the most recently presented tabs
+    /// and evicts them on older inactive tabs with zero display readers to bound memory.
+    func evictInactiveDisplayProjections(retainingActiveTabID activeTabID: UUID, maxWarmTabs: Int = 4) {
+        recentlyPresentedDisplayProjectionTabIDs.removeAll { $0 == activeTabID || sessions[$0] == nil }
+        recentlyPresentedDisplayProjectionTabIDs.insert(activeTabID, at: 0)
+        if recentlyPresentedDisplayProjectionTabIDs.count > maxWarmTabs {
+            recentlyPresentedDisplayProjectionTabIDs.removeSubrange(maxWarmTabs...)
+        }
+        let warmTabIDs = Set(recentlyPresentedDisplayProjectionTabIDs)
+        for (tabID, otherSession) in sessions where !warmTabIDs.contains(tabID) {
+            guard otherSession.displayProjectionSyncState != nil,
+                  !otherSession.bindingTransitionInProgress,
+                  !runtimeSessionStore.presentation.hasTranscriptDisplayReaders(for: otherSession)
+            else {
+                continue
+            }
+            otherSession.evictDisplayProjections()
+        }
     }
 
     func clearBindings() {
