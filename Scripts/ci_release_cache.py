@@ -36,6 +36,7 @@ POLICY_FILES = (
 # the debug key prevents non-Swift PRs from busting the incremental build cache.
 CI_DEBUG_POLICY_FILES = (
     'Scripts/ci_release_cache.py',
+    'Scripts/ci_build_cache_mtimes.py',
     'Scripts/modularization_ci_build.py',
     'Vendor/Sparkle/SHA256SUMS',
 )

@@ -142,9 +142,9 @@ class ReleaseCacheTests(unittest.TestCase):
                     self.assertEqual(debug_key, cache.key(root, root, False, toolchain, scope='ci-debug'))
                 path.write_text(previous)
 
-            # Edits to manifests, Sparkle checksums, or modularization_ci_build.py must bust the CI debug key.
+            # Changes to build inputs or timestamp policy must invalidate the CI debug key.
             for compiler_file in ('Package.swift', 'Package.resolved', 'Scripts/modularization_ci_build.py',
-                                  'Vendor/Sparkle/SHA256SUMS'):
+                                  'Scripts/ci_build_cache_mtimes.py', 'Vendor/Sparkle/SHA256SUMS'):
                 path = root / compiler_file
                 previous = path.read_text()
                 path.write_text(previous + '\n# edit\n')
