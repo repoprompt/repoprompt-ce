@@ -39,7 +39,7 @@ enum RemoteGatewayRequest {
     var requiresConfirmedSync: Bool {
         switch self {
         case .command, .workspacePresentation: true
-        case let .workspaceVoice(request): request.action == .start
+        case let .workspaceVoice(request): request.opensAudio
         default: false
         }
     }
@@ -306,7 +306,7 @@ final class RemoteGatewayRequestRouter {
             guard services.authorizationState().allows(.control) else {
                 return .error(.init(code: "forbidden", message: "Workspace Voice requires Control permission on the Mac."), status: 403)
             }
-            guard request.action != .start || services.workspaceVoiceConsent(context.deviceID) else {
+            guard !request.requiresVoiceConsent || services.workspaceVoiceConsent(context.deviceID) else {
                 return .error(.init(
                     code: "workspace_voice_consent_required",
                     message: "Allow OpenAI data sharing for Workspace Voice in Remote settings on the Mac."

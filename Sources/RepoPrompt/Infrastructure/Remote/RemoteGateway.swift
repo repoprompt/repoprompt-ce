@@ -59,6 +59,7 @@ final class RemoteGatewayController: NSObject {
             workspaceVoiceConsents.insert(fingerprint)
         } else {
             workspaceVoiceConsents.remove(fingerprint)
+            if let ownerID = UUID(uuidString: deviceID) { workspaceVoice.forgetRecovery(ownerID: ownerID) }
             workspaceVoice.invalidateIfUnauthorized()
         }
     }
@@ -76,7 +77,7 @@ final class RemoteGatewayController: NSObject {
     @ObservationIgnored private weak var windowStatesManager: WindowStatesManager?
     // Each service owns its device's staged uploads, including quota and expiry.
     @ObservationIgnored private var controlServices: [String: WindowRemoteAgentControlService] = [:]
-    private let workspaceVoice = RemoteWorkspaceVoiceService()
+    private let workspaceVoice = RemoteWorkspaceVoiceService(recovery: .init(deletionDefaults: .standard))
     private let workspacePresentation = RemoteWorkspacePresentationController()
     private let defaults: UserDefaults
     private let pairingManager: RemotePairingManager
@@ -355,6 +356,7 @@ final class RemoteGatewayController: NSObject {
     func revokePairedDevice(id: String) -> RemoteGatewayRevocationResult {
         do {
             try pairingManager.revokeDevice(id: id)
+            if let ownerID = UUID(uuidString: id) { workspaceVoice.forgetRecovery(ownerID: ownerID) }
             refreshPairingStatus()
             lastError = nil
             return .success
@@ -570,13 +572,16 @@ final class RemoteGatewayController: NSObject {
                     guard let self else { return false }
                     return commandGeneration == generation && authorizationState.allows(.control)
                         && requestRouter.isAuthorized(context)
-                        && (request.action != .start || allowsWorkspaceVoiceDataSharing(deviceID: context.deviceID))
+                        && (!request.requiresVoiceConsent || allowsWorkspaceVoiceDataSharing(deviceID: context.deviceID))
                 }
-                return try workspaceVoice.handle(request, peerEndpointID: context.endpointID, isAuthorized: isAuthorized) { [weak self] in
-                    guard let self else { throw RemoteWorkspaceVoiceError.unavailable }
+                return try workspaceVoice.handle(
+                    request, peerEndpointID: context.endpointID, ownerID: UUID(uuidString: context.deviceID),
+                    isAuthorized: isAuthorized
+                ) { [weak self] authorizeCall in
+                    guard let self, authorizeCall() else { throw RemoteWorkspaceVoiceError.unavailable }
                     if voiceWindows(request.workspaceID).isEmpty {
                         try await setWorkspacePresentation(.init(workspaceID: request.workspaceID, isOpen: true), source: .voice) {
-                            guard isAuthorized() else { throw RemoteWorkspaceVoiceError.unavailable }
+                            guard authorizeCall() else { throw RemoteWorkspaceVoiceError.unavailable }
                         }
                     }
                     return try makeWorkspaceVoiceAccess(workspaceID: request.workspaceID, deviceID: context.deviceID, isCallAuthorized: isAuthorized)
@@ -660,7 +665,10 @@ final class RemoteGatewayController: NSObject {
                     try Task.checkCancellation()
                     guard isAuthorized(), leaseIsValid() else { throw RemoteWorkspaceVoiceError.unavailable }
                     guard self.authorizationState.allows(required) else {
-                        throw RemoteAgentControlServiceError.commandRejected("Changing Mac-wide tools requires Danger permission on the Mac.")
+                        let message = request.operation == .configureTools
+                            ? "Changing Mac-wide tools requires Danger permission on the Mac."
+                            : "The paired device is not authorized to answer this request."
+                        throw RemoteAgentControlServiceError.commandRejected(message)
                     }
                 }
             },
@@ -678,6 +686,22 @@ final class RemoteGatewayController: NSObject {
                     throw RemoteWorkspaceVoiceError.unavailable
                 }
                 return try await RemoteWorkspaceVoiceFiles(window: window, workspaceID: workspaceID).execute(operation, path: path)
+            },
+            writer: { sessionID in
+                guard isAuthorized(), case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                    workspaceID: workspaceID, sessionID: sessionID
+                ), writer.isCurrent else { return nil }
+                return writer
+            },
+            refreshedChatStates: { [weak self] ids in
+                guard !ids.isEmpty, let self, isAuthorized() else { return [:] }
+                let current = await snapshot(deviceID: deviceID)
+                guard isAuthorized() else { return [:] }
+                return current.sessions.reduce(into: [:]) { states, session in
+                    if UUID(uuidString: session.workspaceID) == workspaceID, ids.contains(session.sessionID) {
+                        states[session.sessionID] = session.runState
+                    }
+                }
             },
             canConfigureTools: { [weak self] in
                 self?.authorizationState.allows(.danger) == true
@@ -993,6 +1017,7 @@ final class RemoteGatewayController: NSObject {
         }
         guard let previous = lastPublishedSnapshot else {
             lastPublishedSnapshot = current
+            workspaceVoice.sessionsDidPublish(current.sessions)
             committedPass = publicationPass
             lastIdleInputs = settledInputs
             deferredIdleRefresh = false
@@ -1112,6 +1137,7 @@ final class RemoteGatewayController: NSObject {
 
         guard generation == irohGeneration, !Task.isCancelled else { return }
         lastPublishedSnapshot = current
+        workspaceVoice.sessionsDidPublish(current.sessions)
         committedPass = publicationPass
         lastIdleInputs = settledInputs
         deferredIdleRefresh = false

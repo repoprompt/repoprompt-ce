@@ -7,7 +7,9 @@ import RepoPromptRemoteProtocol
 struct RemoteWorkspaceVoiceChatTools {
     let workspace: RemoteWorkspaceVoiceAccess
     let leaseIsValid: () -> Bool
+    var canFollowUp: (UUID) -> Bool = { _ in true }
     var didDispatch: (UUID) -> Void = { _ in }
+    var didReference: (UUID) -> Void = { _ in }
 
     private func requireAccess() throws {
         try Task.checkCancellation()
@@ -54,6 +56,7 @@ struct RemoteWorkspaceVoiceChatTools {
             let chatID = chat.id
             try requireAccess()
             if tool == "read_chat" {
+                didReference(chatID)
                 let before: RemoteTranscriptCursor? = try decodeCursor(string("before"))
                 let page = try await workspace.transcript(chatID, before)
                 try requireAccess()
@@ -90,7 +93,13 @@ struct RemoteWorkspaceVoiceChatTools {
 
     private func dispatch(_ request: RemoteCommandRequest) async throws -> RemoteCommandResponse {
         try requireAccess()
-        let response = try await workspace.dispatch(request, leaseIsValid)
+        let mayDispatch: @MainActor () -> Bool = {
+            guard leaseIsValid() else { return false }
+            if request.operation == .followUp, let id = request.sessionID { return canFollowUp(id) }
+            return true
+        }
+        guard mayDispatch() else { throw RemoteWorkspaceVoiceError.trustedReviewRequired }
+        let response = try await workspace.dispatch(request, mayDispatch)
         try requireAccess()
         guard response.accepted,
               response.workspaceID.flatMap(UUID.init(uuidString:)) == workspace.workspaceID,
