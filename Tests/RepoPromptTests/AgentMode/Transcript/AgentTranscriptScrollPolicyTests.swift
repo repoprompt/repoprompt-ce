@@ -1861,6 +1861,94 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         XCTAssertEqual(store.snapshot.renderEntries?.entries.first?.block.rows.first?.text, "changed")
     }
 
+    private func tabSnapshot(
+        _ tabID: UUID, item: AgentChatItem, owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
+    ) -> AgentTranscriptUISnapshot {
+        let block = AgentTranscriptRenderBlock(
+            id: "block:\(item.id.uuidString)",
+            kind: .standaloneAssistant,
+            turnID: UUID(),
+            retentionTier: .full,
+            rows: [item],
+            isArchived: false,
+            primaryAnchor: nil,
+            anchorActivityID: item.id,
+            activityIDs: [item.id]
+        )
+        var snapshot = AgentTranscriptUISnapshot.empty
+        snapshot.currentTabID = tabID
+        snapshot.presentation = AgentTranscriptPresentationSnapshot(
+            tabID: tabID,
+            revision: 1,
+            visibleBlocks: [block],
+            workingBlocks: [block],
+            visibleRows: [item],
+            workingRows: [item],
+            metadata: .init(recentAssistantItemIDs: [item.id])
+        )
+        snapshot.presentationRevision = 1
+        snapshot.panePresentation = .transcript
+        snapshot.paneTarget = .init(
+            owner: .owner(owner), tabID: tabID, sessionActivationGeneration: 1,
+            scope: .init(
+                owner: owner, tabID: tabID, sessionIdentity: nil,
+                binding: .init(tabID: tabID, sessionID: UUID(), generation: UUID()),
+                bindingTransitionGeneration: 1
+            )
+        )
+        return snapshot
+    }
+
+    func testTranscriptUIStoreReusesCachedRenderEntriesAcrossTabSwitches() throws {
+        let store = AgentTranscriptUIStore()
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: UUID(), activationEpoch: 1)
+        let tab = UUID()
+        var first = tabSnapshot(tab, item: .assistant("First", sequenceIndex: 1), owner: owner)
+        let second = tabSnapshot(UUID(), item: .assistant("Second", sequenceIndex: 1), owner: owner)
+        store.update(first)
+        let original = try XCTUnwrap(store.snapshot.renderEntries)
+        store.update(second)
+        XCTAssertEqual(store.snapshot.renderEntries?.entries.first?.item?.text, "Second")
+
+        first.paneTarget = .init(owner: .owner(owner), tabID: tab, sessionActivationGeneration: 3, scope: first.paneTarget.scope)
+        store.update(first)
+        let restored = try XCTUnwrap(store.snapshot.renderEntries)
+        original.entries.withUnsafeBufferPointer { before in
+            restored.entries.withUnsafeBufferPointer { after in
+                XCTAssertEqual(before.baseAddress, after.baseAddress)
+            }
+        }
+    }
+
+    func testRenderEntryCacheCannotCrossASavedSessionRebind() throws {
+        let store = AgentTranscriptUIStore()
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: UUID(), activationEpoch: 1)
+        let tab = UUID()
+        var first = tabSnapshot(tab, item: .assistant("Original", sequenceIndex: 1), owner: owner)
+        let sessionID = try XCTUnwrap(first.paneTarget.scope?.binding?.sessionID)
+        store.update(first)
+        let original = try XCTUnwrap(store.snapshot.renderEntries)
+        store.update(tabSnapshot(UUID(), item: .assistant("Another tab", sequenceIndex: 1), owner: owner))
+
+        // Keep even the backing blocks identical. Only the saved binding has changed.
+        first.paneTarget = .init(
+            owner: .owner(owner), tabID: tab, sessionActivationGeneration: 3,
+            scope: .init(
+                owner: owner, tabID: tab, sessionIdentity: nil,
+                binding: .init(tabID: tab, sessionID: sessionID, generation: UUID()),
+                bindingTransitionGeneration: 2
+            )
+        )
+        store.update(first)
+        let rebound = try XCTUnwrap(store.snapshot.renderEntries)
+        XCTAssertEqual(rebound.entries.first?.item?.text, "Original")
+        original.entries.withUnsafeBufferPointer { before in
+            rebound.entries.withUnsafeBufferPointer { after in
+                XCTAssertNotEqual(before.baseAddress, after.baseAddress)
+            }
+        }
+    }
+
     func testBulkToolDisclosureOverridesAndAllowsIndividualToggle() {
         let store = AgentTranscriptDisclosureStore()
         let workspaceID = UUID()

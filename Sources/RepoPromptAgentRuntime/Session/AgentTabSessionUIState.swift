@@ -23,7 +23,10 @@ package struct AgentTabSessionUIState {
     package var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty
     package var transcriptProjectionProtection: AgentTranscriptProjectionProtection = .none
     package var transcriptCanonicalVisibleRowCount: Int = 0
-    package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero
+    package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero {
+        didSet { validatedReplyPresentationProjectionCountsRevision = nil }
+    }
+
     package var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot = .init()
     package var transcriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot = .empty
     package var rawToolResultPayloadRenderRevisionByItemID: [UUID: Int] = [:]
@@ -47,6 +50,9 @@ package struct AgentTabSessionUIState {
     package var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
     package var displayProjectionSyncState: AgentDerivedTranscriptSyncState?
     package var displayProjectionTranscriptRevision: UInt64?
+    /// `remoteTranscriptMutationRevision` at which `transcriptProjectionCounts` was proven to match
+    /// `AgentTranscriptProjectionBuilder.projectionCounts(for: transcript, replyPresentation: true)`.
+    package var validatedReplyPresentationProjectionCountsRevision: UInt64?
 
     // MARK: - Transient Auto-Effort Feedback, Running Status & Streaming Display Buffers
 

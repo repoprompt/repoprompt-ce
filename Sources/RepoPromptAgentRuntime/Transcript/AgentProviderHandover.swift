@@ -176,7 +176,7 @@ package enum AgentProviderHandover {
     /// card bodies or raw provider logs. Canonical import owns harness/meta-tool filtering; an
     /// unfiltered snapshot is conservatively retained. Original ordinals survive control exclusion.
     package static func project(_ transcript: AgentTranscript) throws -> Projection {
-        let normalized = AgentTranscriptPolicyPipeline.persistedTranscript(from: transcript).transcript
+        let normalized = AgentTranscriptPolicyPipeline.persistedTranscriptOnly(from: transcript)
         var turns: [Turn] = []
         var excluded: [Int] = []
         for (index, turn) in normalized.turns.enumerated() {

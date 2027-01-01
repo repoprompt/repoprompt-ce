@@ -135,10 +135,11 @@ package extension AgentSessionDataService {
         existingProjectionCounts: AgentTranscriptProjectionCounts?,
         existingLastUserMessageAt: Date?,
         trustedCanonicalItemCount: Int? = nil,
-        preserveProvidedValues: Bool
+        preserveProvidedValues: Bool,
+        loadedProjectionCounts: AgentTranscriptProjectionCounts?
     ) -> PreparedSessionMetadata {
         if let transcript {
-            let computedProjectionCounts = computeProjectionCounts(in: transcript)
+            let computedProjectionCounts = loadedProjectionCounts ?? computeProjectionCounts(in: transcript)
             return PreparedSessionMetadata(
                 itemCount: trustedCanonicalItemCount ?? computedProjectionCounts.canonicalVisibleRowCount,
                 transcriptProjectionCounts: computedProjectionCounts,
@@ -175,6 +176,21 @@ package extension AgentSessionDataService {
         savedAt: Date? = nil,
         preparation: SavePreparation = .canonicalize,
         trustedCanonicalItemCount: Int? = nil
+    ) -> AgentSession {
+        // Live saves may carry reply-presentation counts, even for canonical transcripts.
+        sessionPreparedForStorage(
+            session, fileURL: fileURL, savedAt: savedAt, preparation: preparation,
+            trustedCanonicalItemCount: trustedCanonicalItemCount, loadedProjectionCounts: nil
+        )
+    }
+
+    private func sessionPreparedForStorage(
+        _ session: AgentSession,
+        fileURL: URL?,
+        savedAt: Date?,
+        preparation: SavePreparation,
+        trustedCanonicalItemCount: Int?,
+        loadedProjectionCounts: AgentTranscriptProjectionCounts?
     ) -> AgentSession {
         var stored = session
         let lastRunState = stored.lastRunState.flatMap(AgentSessionRunState.init(rawValue:))
@@ -221,7 +237,8 @@ package extension AgentSessionDataService {
             existingProjectionCounts: stored.transcriptProjectionCounts,
             existingLastUserMessageAt: stored.lastUserMessageAt,
             trustedCanonicalItemCount: trustedCanonicalItemCount,
-            preserveProvidedValues: preparation == .alreadyCanonicalTranscript
+            preserveProvidedValues: preparation == .alreadyCanonicalTranscript,
+            loadedProjectionCounts: loadedProjectionCounts.flatMap { stored.transcript == session.transcript ? $0 : nil }
         )
         stored.itemCount = metadata.itemCount
         stored.transcriptProjectionCounts = metadata.transcriptProjectionCounts
@@ -284,10 +301,8 @@ package extension AgentSessionDataService {
         } else {
             normalizedTranscript = nil
         }
-        let runtimeTranscript = normalizedTranscript.map {
-            let runtimeNormalized = AgentTranscriptPolicyPipeline.runtimeTranscript($0).transcript
-            return AgentSessionRestoreSupport.sanitizeColdRestoredTranscript(runtimeNormalized)
-        }
+        let runtimeResult = normalizedTranscript.map(AgentTranscriptPolicyPipeline.runtimeTranscript)
+        let runtimeTranscript = runtimeResult.map { AgentSessionRestoreSupport.sanitizeColdRestoredTranscript($0.transcript) }
         let runtimeWorkingItems = runtimeTranscript.map(AgentTranscriptIO.workingSourceItems(from:)) ?? workingItems
         var runtimeSession = session
         runtimeSession.serializationVersion = AgentSession.currentSerializationVersion
@@ -297,8 +312,10 @@ package extension AgentSessionDataService {
         runtimeSession.items = runtimeWorkingItems.map {
             AgentChatItemPersist(from: $0, sanitizeToolResults: false)
         }
-        if let runtimeTranscript {
-            let projectionCounts = computeProjectionCounts(in: runtimeTranscript)
+        if let runtimeTranscript, let runtimeResult {
+            let projectionCounts = runtimeTranscript == runtimeResult.transcript
+                ? AgentTranscriptProjectionBuilder.projectionCounts(for: runtimeResult.projection)
+                : computeProjectionCounts(in: runtimeTranscript)
             runtimeSession.itemCount = projectionCounts.canonicalVisibleRowCount
             runtimeSession.transcriptProjectionCounts = projectionCounts
             runtimeSession.lastUserMessageAt = computeLastUserMessageAt(in: runtimeTranscript)
@@ -323,7 +340,8 @@ package extension AgentSessionDataService {
             fileURL: fileURL,
             savedAt: session.savedAt,
             preparation: .alreadyCanonicalTranscript,
-            trustedCanonicalItemCount: runtimeSession.itemCount
+            trustedCanonicalItemCount: runtimeSession.itemCount,
+            loadedProjectionCounts: runtimeSession.transcriptProjectionCounts
         )
         let needsRewrite = session.serializationVersion < AgentSession.currentSerializationVersion
             || !session.items.isEmpty
