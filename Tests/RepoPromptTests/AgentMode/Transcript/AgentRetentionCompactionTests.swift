@@ -1831,10 +1831,12 @@ import RepoPromptAgentRuntime
                 let distance: CGFloat = abs(before.y - target(0).y) > 1 ? 0 : 24
                 let requested = target(distance)
                 guard abs(before.y - requested.y) > 1 else { return loopState.input.reject("scrollNoRange") }
-                // Use an exact AppKit scroll command. Synthesized wheel events can be
-                // coalesced or ignored by an offscreen window.
+                // The native transcript distinguishes a live scroll from a programmatic
+                // position change. Keep the exact offset even in an offscreen window.
+                NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
                 clip.scroll(to: requested)
                 scrollView.reflectScrolledClipView(clip)
+                NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
                 guard abs(clip.bounds.origin.y - requested.y) <= 1 else { return loopState.input.reject("scrollNotApplied") }
                 await harness.commitHostedLayout()
                 let committedY = clip.bounds.origin.y
@@ -2096,6 +2098,10 @@ import RepoPromptAgentRuntime
                     harness: harness, tabID: tabID, companionTabID: Self.companionTabID,
                     tabSwitchPeriod: 5, loopState: state
                 )
+                if step == 1 || step == 3 {
+                    let document = recorder.transcriptScrollView(in: harness.window)?.documentView as? AppKitTranscriptDocumentView
+                    XCTAssertEqual(document?.followState.isFollowingLiveBottom, step == 3, "Scrolling up must detach and returning to the bottom must resume following")
+                }
                 if step == 4 {
                     XCTAssertEqual(harness.composer(for: Self.companionTabID)?.string, "m10d-companion")
                     XCTAssertNil(harness.composer(for: tabID))
