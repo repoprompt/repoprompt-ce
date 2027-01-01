@@ -7,6 +7,7 @@ enum AppKitTranscriptRowID: Hashable {
     case historyStartDivider
     case entry(AgentTranscriptRenderEntries.Entry.ID)
     case runningIndicator
+    case runFallback(String)
     case delegationApproval
     case interactionCard(String)
     case pendingSubmission(UUID)
@@ -18,7 +19,6 @@ struct AppKitTranscriptRowDescriptor: Equatable {
     let blockID: String?
     let topSpacing: CGFloat
     let estimatedHeight: CGFloat
-    let contentFingerprint: Int
 }
 
 /// Layout constants shared by the AppKit transcript document and floating navigation rail.
@@ -30,13 +30,12 @@ enum AppKitTranscriptLayoutMetrics {
     static let topInset: CGFloat = 16
     static let overscanPadding: CGFloat = 220
     static let repinBottomThreshold: CGFloat = 16
-    static let scrollToBottomVisibilityThreshold: CGFloat = 24
     static let scrollToTopVisibilityThreshold: CGFloat = 120
     static let topAutoLoadTriggerY: CGFloat = 120
     static let topAutoLoadRearmY: CGFloat = 220
     static let heightChangeEpsilon: CGFloat = 0.5
     static let minimumRowHeight: CGFloat = 1
-    static let widthInvalidationEpsilon: CGFloat = 1.0
+    static let widthInvalidationEpsilon: CGFloat = 0.5
     static let maxLiveTabsInMemory = 6
     static let maxSavedTabStates = 24
 }
@@ -179,6 +178,16 @@ struct AppKitTranscriptLayoutEngine {
         )
     }
 
+    /// Banners disappear during expansion and a collapsed range may be replaced.
+    /// Only consider visible message rows, in reading order, as replacement anchors.
+    func visibleContentAnchors(visibleMinY: CGFloat, viewportHeight: CGFloat) -> [Anchor] {
+        visibleIndexRange(visibleMinY: visibleMinY, viewportHeight: viewportHeight, overscan: 0).compactMap { index in
+            let id = descriptors[index].id
+            guard case .entry = id else { return nil }
+            return Anchor(rowID: id, offsetFromViewportTop: rowOrigins[index] - visibleMinY)
+        }
+    }
+
     /// Replaces the row list / clearance / width and returns the anchor-compensated `visibleMinY`.
     @discardableResult
     mutating func updateRows(
@@ -193,11 +202,12 @@ struct AppKitTranscriptLayoutEngine {
 
         if contentWidth > 0,
            measuredWidth > 0,
-           abs(contentWidth - measuredWidth) > AppKitTranscriptLayoutMetrics.widthInvalidationEpsilon
+           abs(contentWidth - measuredWidth) >= AppKitTranscriptLayoutMetrics.widthInvalidationEpsilon
         {
             heightCache.removeAll(keepingCapacity: true)
         }
-        if contentWidth > 0 {
+        // Keep the width of the actual measurement across subpixel frame changes.
+        if contentWidth > 0, measuredWidth == 0 || abs(contentWidth - measuredWidth) >= AppKitTranscriptLayoutMetrics.widthInvalidationEpsilon {
             measuredWidth = contentWidth
         }
 
@@ -423,7 +433,7 @@ struct AppKitTranscriptLayoutEngine {
         totalContentHeight = y + bottomClearance
     }
 
-    private func resolvedVisibleMinY(
+    func resolvedVisibleMinY(
         anchor: Anchor?,
         fallbackVisibleMinY: CGFloat,
         viewportHeight: CGFloat,

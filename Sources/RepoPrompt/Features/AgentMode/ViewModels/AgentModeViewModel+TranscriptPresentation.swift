@@ -173,10 +173,10 @@ extension AgentModeViewModel {
         guard runtimeSessionStore.observation.canSynchronizeDerivedTranscript(
             for: session, requiringLoadedPersistedState: requiringLoadedPersistedState
         ) else { return false }
-        if let binding = session.persistentSessionBindingIdentity, let workspaceManager {
-            let activeID = workspaceManager.activeAgentSessionID(forTabID: session.tabID)
-            if activeID != binding.sessionID, !(activeID == nil && (session.qualifiedRestorationReadiness.isCreating || session.localConversationOrigin == .createdBinding)) { return false }
-        }
+        if let binding = session.persistentSessionBindingIdentity,
+           let workspaceManager,
+           workspaceManager.activeAgentSessionID(forTabID: session.tabID, inWorkspaceID: binding.workspaceID) != binding.sessionID
+        { return false }
         return true
     }
 
@@ -277,11 +277,17 @@ extension AgentModeViewModel {
             }
         #endif
         let nextScope = sessions[session.tabID] === session ? transcriptPresentationScope(for: session) : nil
-        guard contentChanged || performanceChanged || forceRevision || activeTranscriptPresentationScope != nextScope else { return false }
+        guard contentChanged || performanceChanged || forceRevision || activeTranscriptPresentationScope != nextScope else {
+            return false
+        }
         #if DEBUG || EDIT_FLOW_PERF
-            if contentChanged { session.transcriptPerformanceSnapshot.projectionPublishCount += 1 }
+            if contentChanged {
+                session.transcriptPerformanceSnapshot.projectionPublishCount += 1
+            }
         #endif
-        let nextRevision = (contentChanged || forceRevision) ? currentSnapshot.revision &+ 1 : currentSnapshot.revision
+        let nextRevision = (contentChanged || forceRevision)
+            ? currentSnapshot.revision &+ 1
+            : currentSnapshot.revision
         activeTranscriptPresentationScope = nextScope
         activeTranscriptPresentation = AgentTranscriptPresentationSnapshot(
             tabID: candidateSnapshot.tabID,
@@ -482,9 +488,6 @@ extension AgentModeViewModel {
             if session.selectedAgent != .codexExec, !session.pendingAssistantDelta.isEmpty {
                 streamRuntime.flushPendingAssistantDelta(session)
             }
-            if session.hasLoadedPersistedState, !session.bindingTransitionInProgress,
-               session.authoritativeHydratedBindingTransitionGeneration != session.bindingTransitionGeneration
-            { session.markCurrentBindingHydrated() }
             let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
                 for: session,
                 reason: .liveMutation,
@@ -977,9 +980,6 @@ extension AgentModeViewModel {
             // Deferred owner-side catch-up, never on the ledger/mask callback stack.
             // In particular an occurrence can release staged rows without adding text.
             if !session.terminalCommitInProgress, canBuildOrPublishActiveTranscriptBindings(for: session) {
-                if session.hasLoadedPersistedState, !session.bindingTransitionInProgress,
-                   session.authoritativeHydratedBindingTransitionGeneration != session.bindingTransitionGeneration
-                { session.markCurrentBindingHydrated() }
                 let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
                     for: session,
                     reason: .liveMutation
@@ -1063,6 +1063,7 @@ extension AgentModeViewModel {
         var invalidation: ActiveUIInvalidation = []
         var shouldRefreshSidebarForRunState = false
         let previousTranscriptPresentation = activeTranscriptPresentation
+        let previousScope = activeTranscriptPresentationScope
         let previousTranscriptSnapshot = ui.transcript.snapshot
         let previousRunInteractionSnapshot = ui.runInteraction.snapshot
 
@@ -1083,10 +1084,14 @@ extension AgentModeViewModel {
             isRestoringState = true
             defer { isRestoringState = false }
 
-            if session.hasLoadedPersistedState, !session.bindingTransitionInProgress, session.authoritativeHydratedBindingTransitionGeneration != session.bindingTransitionGeneration { session.markCurrentBindingHydrated() }
-            let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(for: session, reason: .liveMutation)
-            if !displayCatchUpInFlight { publishTranscriptPresentation(from: session) }
-            if activeTranscriptPresentation != previousTranscriptPresentation {
+            let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                for: session,
+                reason: .liveMutation
+            )
+            if !displayCatchUpInFlight {
+                publishTranscriptPresentation(from: session)
+            }
+            if activeTranscriptPresentationScope != previousScope || activeTranscriptPresentation != previousTranscriptPresentation {
                 invalidation.formUnion([.transcript, .runtimeMetrics, .runInteraction])
             }
             let nextLiveBashExecutionByItemID = session.bashLiveExecutionByTranscriptItemID

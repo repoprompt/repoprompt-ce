@@ -34,13 +34,13 @@ private struct TranscriptRowHeightObserverView: View {
 @MainActor
 final class TranscriptRowCellView: NSView {
     var rowID: AppKitTranscriptRowID?
-    var contentFingerprint: Int = 0
     var configuredWidth: CGFloat = 0
     var onMeasuredHeightChanged: ((AppKitTranscriptRowID, CGFloat) -> Void)?
 
     private let hostingController: NSHostingController<AnyView>
     private var rawRootView: AnyView
     private var isConfiguring = false
+    private var configurationGeneration: UInt64 = 0
     private var lastReportedHeight: CGFloat = 0
 
     override var isFlipped: Bool {
@@ -64,14 +64,10 @@ final class TranscriptRowCellView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(rowID: AppKitTranscriptRowID, fingerprint: Int, width: CGFloat, rootView: AnyView) {
-        let widthChanged = abs(configuredWidth - width) > 0.5
-        let needsUpdate = self.rowID != rowID || contentFingerprint != fingerprint || widthChanged
+    func configure(rowID: AppKitTranscriptRowID, width: CGFloat, rootView: AnyView) {
         self.rowID = rowID
-        contentFingerprint = fingerprint
         configuredWidth = width
         rawRootView = rootView
-        guard needsUpdate else { return }
         applyWrappedRootView(width: width)
     }
 
@@ -79,7 +75,7 @@ final class TranscriptRowCellView: NSView {
         let minHeight = rowID.map(AppKitTranscriptLayoutEngine.minimumHeight(for:))
             ?? AppKitTranscriptLayoutMetrics.minimumRowHeight
         guard width > 0 else { return minHeight }
-        if abs(configuredWidth - width) > 0.5 {
+        if abs(configuredWidth - width) >= AppKitTranscriptLayoutMetrics.widthInvalidationEpsilon {
             configuredWidth = width
             applyWrappedRootView(width: width)
         }
@@ -102,13 +98,15 @@ final class TranscriptRowCellView: NSView {
     private func applyWrappedRootView(width: CGFloat) {
         isConfiguring = true
         defer { isConfiguring = false }
+        configurationGeneration &+= 1
+        let generation = configurationGeneration
         let currentID = rowID
         let wrapped = TranscriptRowHeightObserverView(
             rowID: currentID,
             width: width,
             content: rawRootView,
             onHeightChange: { [weak self] reportedID, newHeight in
-                guard let self, !self.isConfiguring, rowID == reportedID else { return }
+                guard let self, configurationGeneration == generation, !self.isConfiguring, rowID == reportedID else { return }
                 let minHeight = AppKitTranscriptLayoutEngine.minimumHeight(for: reportedID)
                 let clamped = max(minHeight, newHeight.rounded(.up))
                 guard abs(clamped - lastReportedHeight) > AppKitTranscriptLayoutMetrics.heightChangeEpsilon else { return }
@@ -126,6 +124,7 @@ final class TranscriptRowCellView: NSView {
 /// detach live-bottom following immediately on the very first wheel tick.
 @MainActor
 final class TranscriptNSScrollView: NSScrollView {
+    private(set) var isProcessingWheel = false
     var onWheelScrollResult: ((_ oldOriginY: CGFloat, _ newOriginY: CGFloat, _ deltaY: CGFloat) -> Void)?
 
     override init(frame frameRect: NSRect) {
@@ -147,7 +146,9 @@ final class TranscriptNSScrollView: NSScrollView {
 
     override func scrollWheel(with event: NSEvent) {
         let oldOriginY = contentView.bounds.origin.y
+        isProcessingWheel = true
         super.scrollWheel(with: event)
+        isProcessingWheel = false
         let newOriginY = contentView.bounds.origin.y
         let deltaY = event.scrollingDeltaY
         let originChanged = abs(newOriginY - oldOriginY) > 0.1
@@ -195,8 +196,18 @@ final class AppKitTranscriptDocumentView: NSView {
     private var lastObservedOriginY: CGFloat = 0
     private var isLiveUserScrolling = false
     private var hasLoadableOlderHistory = false
+    private var awaitingHistoryPrepend = false
     private var lastReportedMetrics: MetricsReport?
     private var pendingRestoreOffsetY: CGFloat?
+    private var renderRevision: UUID?
+    private var continuationScheduled = false
+    private var needsInitialMeasurements = false
+
+    /// Resizing a clip view can clamp its origin synchronously without user input.
+    func setHostFrame(_ frame: NSRect) {
+        guard let scrollView = owningScrollView, scrollView.frame != frame else { return }
+        performLayoutTransaction { scrollView.frame = frame }
+    }
 
     var onMetricsChanged: ((MetricsReport) -> Void)?
     var onRequestAutoLoadOlderHistory: (() -> Void)?
@@ -211,6 +222,8 @@ final class AppKitTranscriptDocumentView: NSView {
         onMetricsChanged = nil
         onRequestAutoLoadOlderHistory = nil
         rowViewBuilder = nil
+        lastReportedMetrics = nil
+        pendingDynamicHeights.removeAll(keepingCapacity: true)
     }
 
     init(
@@ -269,6 +282,10 @@ final class AppKitTranscriptDocumentView: NSView {
 
     // MARK: - Public Updates & Commands
 
+    var restorableOffsetY: CGFloat {
+        pendingRestoreOffsetY ?? currentVisibleMinY
+    }
+
     var currentVisibleMinY: CGFloat {
         owningScrollView?.contentView.bounds.origin.y ?? 0
     }
@@ -293,71 +310,85 @@ final class AppKitTranscriptDocumentView: NSView {
         descriptors: [AppKitTranscriptRowDescriptor],
         bottomClearance: CGFloat,
         hasLoadableOlderHistory: Bool,
+        renderRevision: UUID = UUID(),
         rowBuilder: @escaping (AppKitTranscriptRowID) -> AnyView?
     ) {
         let viewportHeight = currentViewportHeight
         let viewportWidth = owningScrollView?.contentView.bounds.width ?? frame.width
         let contentWidth = currentContentWidth
         let widthChanged = layoutEngine.measuredWidth > 0
-            && abs(contentWidth - layoutEngine.measuredWidth) > AppKitTranscriptLayoutMetrics.widthInvalidationEpsilon
+            && abs(contentWidth - layoutEngine.measuredWidth) >= AppKitTranscriptLayoutMetrics.widthInvalidationEpsilon
 
-        let descriptorsIdentical = !widthChanged
+        // The descriptor cache changes revision for a new snapshot, even if the IDs
+        // and lengths are unchanged. Avoid hashing the streaming text a second time.
+        let renderChanged = self.renderRevision != renderRevision
+        let descriptorsIdentical = !renderChanged && !widthChanged
+            && lastReportedMetrics?.scrollMetrics.viewportHeight == viewportHeight
             && abs(layoutEngine.bottomClearance - bottomClearance) <= 0.5
             && self.hasLoadableOlderHistory == hasLoadableOlderHistory
-            && layoutEngine.descriptors == descriptors
             && pendingRestoreOffsetY == nil
 
         self.hasLoadableOlderHistory = hasLoadableOlderHistory
+        self.renderRevision = renderRevision
         rowViewBuilder = rowBuilder
+        // Do not throw away an evicted tab's measured sizes against a provisional
+        // zero-sized clip view. Layout will supply a real width before mounting.
+        let measuredContentWidth = viewportWidth > 0 ? contentWidth : 0
 
-        if descriptorsIdentical, !mountedCells.isEmpty || descriptors.isEmpty {
-            return
-        }
+        if descriptorsIdentical, !mountedCells.isEmpty || descriptors.isEmpty { return }
 
         let effectiveVisibleMinY = pendingRestoreOffsetY ?? currentVisibleMinY
-        if viewportHeight > 0 {
+        if viewportWidth > 0, viewportHeight > 0, !descriptors.isEmpty {
             pendingRestoreOffsetY = nil
         }
 
+        let anchors = awaitingHistoryPrepend && !followState.isFollowingLiveBottom
+            ? layoutEngine.visibleContentAnchors(visibleMinY: effectiveVisibleMinY, viewportHeight: viewportHeight)
+            : []
+        if !hasLoadableOlderHistory || layoutEngine.descriptors.first?.id != descriptors.first?.id {
+            awaitingHistoryPrepend = false
+        }
         let targetOriginY = layoutEngine.updateRows(
             descriptors,
             bottomClearance: bottomClearance,
-            contentWidth: contentWidth,
+            contentWidth: measuredContentWidth,
             viewportHeight: viewportHeight,
             currentVisibleMinY: effectiveVisibleMinY,
             isFollowingLiveBottom: followState.isFollowingLiveBottom
         )
 
-        if widthChanged {
-            for id in mountedCells.keys {
-                mountedCells[id]?.needsMeasurement = true
-            }
-        }
+        // Preserve exact geometry on short transcripts without keeping all those
+        // views live. Long transcripts only measure the viewport and overscan.
+        needsInitialMeasurements = TranscriptRowStackPolicy.usesExactLayout(rowCount: descriptors.count)
+            && descriptors.contains { layoutEngine.cachedHeight(for: $0.id) == nil }
 
-        let validIDs = Set(descriptors.map(\.id))
-        for mountedID in Array(mountedCells.keys) where !validIDs.contains(mountedID) {
-            recycleCell(for: mountedID)
-        }
-        for descriptor in descriptors {
-            guard var mounted = mountedCells[descriptor.id] else { continue }
-            if mounted.view.contentFingerprint != descriptor.contentFingerprint {
-                if let built = rowBuilder(descriptor.id) {
-                    mounted.view.configure(
-                        rowID: descriptor.id,
-                        fingerprint: descriptor.contentFingerprint,
-                        width: contentWidth,
-                        rootView: built
-                    )
-                    mounted.needsMeasurement = true
-                    mountedCells[descriptor.id] = mounted
-                }
+        // Reconfigure only live cells. Off-screen rows receive the current builder
+        // on mount, including a row recycled back into the very same hosting view.
+        for id in Array(mountedCells.keys) {
+            guard layoutEngine.rowIndexByID[id] != nil, var mounted = mountedCells[id] else {
+                recycleCell(for: id)
+                continue
             }
+            guard renderChanged || widthChanged else { continue }
+            guard let built = rowBuilder(id) else {
+                recycleCell(for: id)
+                continue
+            }
+            pendingDynamicHeights.removeValue(forKey: id)
+            mounted.view.configure(rowID: id, width: contentWidth, rootView: built)
+            mounted.needsMeasurement = true
+            mountedCells[id] = mounted
         }
 
         performLayoutTransaction {
             syncDocumentFrame(viewportWidth: viewportWidth, viewportHeight: viewportHeight)
-            applyScrollOriginY(targetOriginY, animated: false)
-            syncVisibleCellsAndMeasure()
+            let retained = anchors.first { layoutEngine.rowIndexByID[$0.rowID] != nil }
+            let offset = layoutEngine.resolvedVisibleMinY(
+                anchor: retained, fallbackVisibleMinY: targetOriginY,
+                viewportHeight: viewportHeight, isFollowingLiveBottom: followState.isFollowingLiveBottom
+            )
+            applyScrollOriginY(offset, animated: false)
+            syncVisibleCellsAndMeasure(preserving: retained)
         }
         publishMetricsIfNeeded()
     }
@@ -369,7 +400,7 @@ final class AppKitTranscriptDocumentView: NSView {
         guard viewportWidth > 0, viewportHeight > 0 else { return }
         let contentWidth = currentContentWidth
         let widthChanged = layoutEngine.measuredWidth > 0
-            && abs(contentWidth - layoutEngine.measuredWidth) > AppKitTranscriptLayoutMetrics.widthInvalidationEpsilon
+            && abs(contentWidth - layoutEngine.measuredWidth) >= AppKitTranscriptLayoutMetrics.widthInvalidationEpsilon
 
         let effectiveVisibleMinY = pendingRestoreOffsetY ?? currentVisibleMinY
         let targetOriginY = layoutEngine.updateRows(
@@ -380,8 +411,10 @@ final class AppKitTranscriptDocumentView: NSView {
             currentVisibleMinY: effectiveVisibleMinY,
             isFollowingLiveBottom: followState.isFollowingLiveBottom
         )
-        pendingRestoreOffsetY = nil
+        if !layoutEngine.descriptors.isEmpty { pendingRestoreOffsetY = nil }
         if widthChanged {
+            needsInitialMeasurements = TranscriptRowStackPolicy.usesExactLayout(rowCount: layoutEngine.descriptors.count)
+            pendingDynamicHeights.removeAll(keepingCapacity: true)
             for id in mountedCells.keys {
                 mountedCells[id]?.needsMeasurement = true
             }
@@ -395,6 +428,8 @@ final class AppKitTranscriptDocumentView: NSView {
     }
 
     func scrollToBottom(animated: Bool) {
+        awaitingHistoryPrepend = false
+        pendingRestoreOffsetY = nil
         followState.pinToLiveBottom()
         let maxY = layoutEngine.maxScrollY(viewportHeight: currentViewportHeight)
         applyScrollOriginY(maxY, animated: animated)
@@ -408,6 +443,7 @@ final class AppKitTranscriptDocumentView: NSView {
     }
 
     func scrollToTop(animated: Bool) {
+        awaitingHistoryPrepend = false
         followState.detachFromLiveBottom()
         applyScrollOriginY(0, animated: animated)
         syncVisibleCellsAndMeasure()
@@ -415,6 +451,7 @@ final class AppKitTranscriptDocumentView: NSView {
     }
 
     func scrollToBlock(id blockID: String, placement: TranscriptScrollBlockPlacement, animated: Bool) {
+        awaitingHistoryPrepend = false
         followState.detachFromLiveBottom()
         guard let targetY = layoutEngine.scrollOffsetForBlock(
             id: blockID,
@@ -449,17 +486,24 @@ final class AppKitTranscriptDocumentView: NSView {
         }
     }
 
+    func prepareHistoryPrepend() {
+        awaitingHistoryPrepend = true
+        detachFromLiveBottom()
+    }
+
     func detachFromLiveBottom() {
         followState.detachFromLiveBottom()
         publishMetricsIfNeeded()
     }
 
     func pinToLiveBottom() {
+        awaitingHistoryPrepend = false
         followState.pinToLiveBottom()
         publishMetricsIfNeeded()
     }
 
     func restoreSavedOffset(_ offsetY: CGFloat, isFollowingLiveBottom: Bool) {
+        awaitingHistoryPrepend = false
         if isFollowingLiveBottom {
             followState.pinToLiveBottom()
             pendingRestoreOffsetY = nil
@@ -467,7 +511,7 @@ final class AppKitTranscriptDocumentView: NSView {
             followState.detachFromLiveBottom()
             pendingRestoreOffsetY = offsetY
         }
-        if currentViewportHeight > 0 {
+        if currentViewportHeight > 0, !layoutEngine.descriptors.isEmpty {
             let targetY = isFollowingLiveBottom
                 ? layoutEngine.maxScrollY(viewportHeight: currentViewportHeight)
                 : offsetY
@@ -568,9 +612,9 @@ final class AppKitTranscriptDocumentView: NSView {
     @objc private func handleClipViewBoundsChanged(_: Notification) {
         guard let scrollView = owningScrollView else { return }
         let newOriginY = scrollView.contentView.bounds.origin.y
-        if layoutTransactionDepth == 0, !isApplyingProgrammaticScroll {
+        if layoutTransactionDepth == 0, !isApplyingProgrammaticScroll, !scrollView.isProcessingWheel {
             let oldOriginY = lastObservedOriginY
-            if abs(newOriginY - oldOriginY) > 0.5 {
+            if isLiveUserScrolling, abs(newOriginY - oldOriginY) > 0.5 {
                 followState.noteUserScroll(
                     oldOriginY: oldOriginY,
                     newOriginY: newOriginY,
@@ -601,8 +645,8 @@ final class AppKitTranscriptDocumentView: NSView {
 
     // MARK: - Virtualization & Synchronous Anchor-Compensated Layout
 
-    private func syncVisibleCellsAndMeasure() {
-        guard let scrollView = owningScrollView else { return }
+    private func syncVisibleCellsAndMeasure(preserving anchor: AppKitTranscriptLayoutEngine.Anchor? = nil) {
+        guard let scrollView = owningScrollView, rowViewBuilder != nil else { return }
         let viewportWidth = scrollView.contentView.bounds.width
         let viewportHeight = scrollView.contentView.bounds.height
         guard viewportWidth > 0, viewportHeight > 0 else { return }
@@ -611,10 +655,10 @@ final class AppKitTranscriptDocumentView: NSView {
         var pass = 0
         while pass < 3 {
             pass += 1
-            let visibleRange = layoutEngine.visibleIndexRange(
-                visibleMinY: currentVisibleMinY,
-                viewportHeight: viewportHeight
-            )
+            let initialPass = needsInitialMeasurements
+            needsInitialMeasurements = false
+            let viewport = layoutEngine.visibleIndexRange(visibleMinY: currentVisibleMinY, viewportHeight: viewportHeight)
+            let visibleRange = initialPass ? layoutEngine.descriptors.indices : viewport
             var neededIDs = Set<AppKitTranscriptRowID>()
             neededIDs.reserveCapacity(visibleRange.count)
             for idx in visibleRange {
@@ -639,6 +683,7 @@ final class AppKitTranscriptDocumentView: NSView {
 
             for idx in visibleRange {
                 let descriptor = layoutEngine.descriptors[idx]
+                if initialPass, !viewport.contains(idx), layoutEngine.cachedHeight(for: descriptor.id) != nil { continue }
                 let cellView: TranscriptRowCellView
                 var shouldMeasure = false
 
@@ -653,7 +698,6 @@ final class AppKitTranscriptDocumentView: NSView {
                     guard let builtView = rowViewBuilder?(descriptor.id) else { continue }
                     cellView = dequeueCell(
                         rowID: descriptor.id,
-                        fingerprint: descriptor.contentFingerprint,
                         width: contentWidth,
                         rootView: builtView
                     )
@@ -663,6 +707,7 @@ final class AppKitTranscriptDocumentView: NSView {
                 }
 
                 if shouldMeasure {
+                    pendingDynamicHeights.removeValue(forKey: descriptor.id)
                     let measured = cellView.measuredHeight(forWidth: contentWidth)
                     let result = layoutEngine.recordMeasuredHeight(
                         measured,
@@ -681,13 +726,28 @@ final class AppKitTranscriptDocumentView: NSView {
             performLayoutTransaction {
                 syncDocumentFrame(viewportWidth: viewportWidth, viewportHeight: viewportHeight)
                 if anyHeightChanged {
-                    applyScrollOriginY(latestAdjustedY, animated: false)
+                    let offset = layoutEngine.resolvedVisibleMinY(
+                        anchor: anchor, fallbackVisibleMinY: latestAdjustedY,
+                        viewportHeight: viewportHeight, isFollowingLiveBottom: followState.isFollowingLiveBottom
+                    )
+                    applyScrollOriginY(offset, animated: false)
                 }
                 positionMountedCells(contentWidth: contentWidth)
             }
-            if !anyHeightChanged {
-                break
-            }
+            if !anyHeightChanged, !initialPass { return }
+        }
+
+        // A run of overestimated rows can expose additional cells on every pass.
+        // Bound synchronous work while continuing until the viewport is covered.
+        let remaining = layoutEngine.visibleIndexRange(visibleMinY: currentVisibleMinY, viewportHeight: viewportHeight)
+        guard !continuationScheduled, remaining.contains(where: { mountedCells[layoutEngine.descriptors[$0].id] == nil }) else { return }
+        continuationScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            continuationScheduled = false
+            guard rowViewBuilder != nil else { return }
+            syncVisibleCellsAndMeasure()
+            publishMetricsIfNeeded()
         }
     }
 
@@ -762,17 +822,16 @@ final class AppKitTranscriptDocumentView: NSView {
 
     private func dequeueCell(
         rowID: AppKitTranscriptRowID,
-        fingerprint: Int,
         width: CGFloat,
         rootView: AnyView
     ) -> TranscriptRowCellView {
         let cell: TranscriptRowCellView
         if let recycled = reusePool.popLast() {
             cell = recycled
-            cell.configure(rowID: rowID, fingerprint: fingerprint, width: width, rootView: rootView)
+            cell.configure(rowID: rowID, width: width, rootView: rootView)
         } else {
             cell = TranscriptRowCellView(rootView: rootView)
-            cell.configure(rowID: rowID, fingerprint: fingerprint, width: width, rootView: rootView)
+            cell.configure(rowID: rowID, width: width, rootView: rootView)
         }
         cell.onMeasuredHeightChanged = { [weak self] changedID, newHeight in
             self?.scheduleDynamicHeightUpdate(for: changedID, height: newHeight)
@@ -781,6 +840,7 @@ final class AppKitTranscriptDocumentView: NSView {
     }
 
     private func recycleCell(for id: AppKitTranscriptRowID) {
+        pendingDynamicHeights.removeValue(forKey: id)
         guard let removed = mountedCells.removeValue(forKey: id) else { return }
         removed.view.onMeasuredHeightChanged = nil
         removed.view.removeFromSuperview()
@@ -790,7 +850,7 @@ final class AppKitTranscriptDocumentView: NSView {
     }
 
     private func scheduleDynamicHeightUpdate(for id: AppKitTranscriptRowID, height: CGFloat) {
-        guard mountedCells[id] != nil else { return }
+        guard rowViewBuilder != nil, let cell = mountedCells[id], !cell.needsMeasurement else { return }
         pendingDynamicHeights[id] = height
         guard !dynamicResizeScheduled else { return }
         dynamicResizeScheduled = true
@@ -856,7 +916,21 @@ final class AppKitTranscriptDocumentView: NSView {
 /// the transcript from scratch.
 @MainActor
 final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
+    struct PresentationIdentity: Equatable {
+        let scope: AgentSessionPresentationScope?
+        let sessionID: UUID?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            guard lhs.sessionID == rhs.sessionID else { return false }
+            if let left = lhs.scope, let right = rhs.scope {
+                return left.sharesMaterializedTranscript(with: right)
+            }
+            return lhs.scope == nil && rhs.scope == nil
+        }
+    }
+
     struct SavedTabState {
+        let identity: PresentationIdentity?
         var scrollOffsetY: CGFloat
         var isFollowingLiveBottom: Bool
         var heightCache: [AppKitTranscriptRowID: CGFloat]
@@ -865,8 +939,12 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
 
     struct DescriptorCacheKey: Equatable {
         let tabID: UUID
-        let panePresentationHash: Int
-        let presentationRevision: Int
+        let transcript: AgentTranscriptUISnapshot
+        let interaction: AgentRunInteractionUISnapshot
+        let renderContext: AgentModeChatDetailView.TranscriptRenderContext
+        let submission: AgentComposerPendingSubmission?
+        let isRoutingFreshTask: Bool
+        let identity: PresentationIdentity
         let bulkDisclosureRevision: UInt64
         let fontPresetRaw: Double
         let isDarkScheme: Bool
@@ -875,14 +953,12 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
         let archivedBlockCount: Int
         let showsHistoryStartDivider: Bool
         let showsRunningIndicator: Bool
-        let runningStatusText: String?
-        let activeRunStartedAt: Date?
-        let delegationFingerprint: Int
-        let interactionCardFingerprint: Int
-        let pendingSubmissionFingerprint: Int
+        let delegationRequests: Int
+        let delegationConfirmations: Int
     }
 
     struct CachedDescriptors {
+        let revision = UUID()
         let key: DescriptorCacheKey
         let descriptors: [AppKitTranscriptRowDescriptor]
         let entryByID: [AppKitTranscriptRowID: AgentTranscriptRenderEntries.Entry]
@@ -891,11 +967,13 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
     @MainActor
     final class TabInstance {
         let tabID: UUID
+        let identity: PresentationIdentity?
         let scrollView: TranscriptNSScrollView
         let documentView: AppKitTranscriptDocumentView
 
-        init(tabID: UUID, saved: SavedTabState?) {
+        init(tabID: UUID, identity: PresentationIdentity?, saved: SavedTabState?) {
             self.tabID = tabID
+            self.identity = identity
             scrollView = TranscriptNSScrollView(frame: .zero)
             documentView = AppKitTranscriptDocumentView(
                 scrollView: scrollView,
@@ -904,10 +982,14 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
                 isFollowingLiveBottom: saved?.isFollowingLiveBottom ?? true
             )
             scrollView.documentView = documentView
+            if let saved, !saved.isFollowingLiveBottom {
+                documentView.restoreSavedOffset(saved.scrollOffsetY, isFollowingLiveBottom: false)
+            }
         }
     }
 
     private var liveInstances: [UUID: TabInstance] = [:]
+    private var placeholder: TabInstance?
     private var liveLRU: [UUID] = []
     private var savedStates: [UUID: SavedTabState] = [:]
     private var savedLRU: [UUID] = []
@@ -918,7 +1000,37 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
     var isTranscriptWindowExpandedByTabID: [UUID: Bool] = [:]
 
     var activeInstance: TabInstance? {
-        activeTabID.flatMap { liveInstances[$0] }
+        placeholder ?? activeTabID.flatMap { liveInstances[$0] }
+    }
+
+    /// A send belongs to the mounted history, not the transient waiting pane.
+    /// Keep this bookkeeping non-published so updating a native view never
+    /// invalidates the SwiftUI parent while it is being reconciled.
+    var lastPresentedPendingSendByTab: [UUID: UUID] = [:]
+
+    func activeHistory(tabID: UUID, identity: PresentationIdentity) -> AppKitTranscriptDocumentView? {
+        guard placeholder == nil, let instance = activeInstance, instance.tabID == tabID,
+              instance.identity == identity, instance.scrollView.superview != nil else { return nil }
+        return instance.documentView
+    }
+
+    func revealPendingSend(
+        _ reveal: AgentModeChatDetailView.PendingSendReveal,
+        identity: PresentationIdentity,
+        currentScope: AgentModeChatDetailView.BottomRevealScope,
+        activeTabID: UUID?,
+        destinationTabID: UUID?
+    ) {
+        guard let activeTabID, currentScope.mount.hasTranscript,
+              let document = activeHistory(tabID: activeTabID, identity: identity),
+              document.layoutEngine.rowIndexByID[.pendingSubmission(reveal.submissionID)] != nil,
+              reveal.claim(
+                  currentScope: currentScope,
+                  activeTabID: activeTabID,
+                  destinationTabID: destinationTabID,
+                  lastPresented: &lastPresentedPendingSendByTab
+              ) else { return }
+        document.scrollToBottom(animated: false)
     }
 
     var isFollowingLiveBottom: Bool {
@@ -935,10 +1047,39 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
     }
 
     func storeCachedDescriptors(_ cached: CachedDescriptors, for tabID: UUID) {
-        cachedDescriptorsByTabID[tabID] = cached
+        if cached.key.transcript.panePresentation == .transcript {
+            cachedDescriptorsByTabID[tabID] = cached
+        }
     }
 
-    func activateTab(_ tabID: UUID) -> TabInstance {
+    func activateTab(_ tabID: UUID, identity: PresentationIdentity? = nil, presentingHistory: Bool = true) -> TabInstance {
+        // An empty waiting pane or pending first send can arrive before the real
+        // transcript. Give it a transient document so it cannot clamp a saved offset
+        // or recycle the interactive rows of an already materialized conversation.
+        if let placeholder {
+            if !presentingHistory, placeholder.tabID == tabID, placeholder.identity == identity { return placeholder }
+            placeholder.documentView.disconnectActiveHostCallbacks()
+            placeholder.scrollView.removeFromSuperview()
+            self.placeholder = nil
+            activeTabID = nil
+        }
+        if !presentingHistory {
+            if let previous = activeInstance {
+                saveState(from: previous)
+                previous.documentView.disconnectActiveHostCallbacks()
+            }
+            let instance = TabInstance(tabID: tabID, identity: identity, saved: nil)
+            placeholder = instance
+            activeTabID = tabID
+            return instance
+        }
+        // A tab can outlive its session, writer or workspace. Never reattach forms or
+        // apply a saved position from a different installation of the tab.
+        if let instance = liveInstances[tabID] {
+            if instance.identity != identity { resetTab(tabID) }
+        } else if let saved = savedStates[tabID], saved.identity != identity {
+            resetTab(tabID)
+        }
         if let previousID = activeTabID, previousID != tabID, let previous = liveInstances[previousID] {
             saveState(from: previous)
             previous.documentView.disconnectActiveHostCallbacks()
@@ -951,7 +1092,7 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
         }
 
         let saved = savedStates[tabID]
-        let instance = TabInstance(tabID: tabID, saved: saved)
+        let instance = TabInstance(tabID: tabID, identity: identity, saved: saved)
         liveInstances[tabID] = instance
         touchLRU(tabID, in: &liveLRU)
         evictExcessLiveTabs(preserving: tabID)
@@ -968,9 +1109,30 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
             existing.scrollView.removeFromSuperview()
         }
         liveLRU.removeAll { $0 == tabID }
+        lastPresentedPendingSendByTab.removeValue(forKey: tabID)
         savedStates.removeValue(forKey: tabID)
         savedLRU.removeAll { $0 == tabID }
         cachedDescriptorsByTabID.removeValue(forKey: tabID)
+        showCompressedHistoryByTabID.removeValue(forKey: tabID)
+        isTranscriptWindowExpandedByTabID.removeValue(forKey: tabID)
+        if activeTabID == tabID { activeTabID = nil }
+    }
+
+    /// Hosted SwiftUI rows can capture the detail and its state objects. Release
+    /// those views on departure, preserving only bounded value snapshots.
+    func releaseLiveViews() {
+        placeholder?.documentView.disconnectActiveHostCallbacks()
+        placeholder?.scrollView.removeFromSuperview()
+        placeholder = nil
+        for instance in liveInstances.values {
+            saveState(from: instance)
+            instance.documentView.disconnectActiveHostCallbacks()
+            instance.scrollView.removeFromSuperview()
+        }
+        liveInstances.removeAll()
+        liveLRU.removeAll()
+        cachedDescriptorsByTabID.removeAll()
+        activeTabID = nil
     }
 
     func pruneClosedTabs(keeping validTabIDs: Set<UUID>) {
@@ -988,7 +1150,9 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
         let uiStateTabIDs = Set(showCompressedHistoryByTabID.keys)
             .union(isTranscriptWindowExpandedByTabID.keys)
             .union(cachedDescriptorsByTabID.keys)
+            .union(lastPresentedPendingSendByTab.keys)
         for id in uiStateTabIDs where !validTabIDs.contains(id) && id != activeTabID {
+            lastPresentedPendingSendByTab.removeValue(forKey: id)
             showCompressedHistoryByTabID.removeValue(forKey: id)
             isTranscriptWindowExpandedByTabID.removeValue(forKey: id)
             cachedDescriptorsByTabID.removeValue(forKey: id)
@@ -1034,7 +1198,8 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
     private func saveState(from instance: TabInstance) {
         let doc = instance.documentView
         savedStates[instance.tabID] = SavedTabState(
-            scrollOffsetY: doc.currentVisibleMinY,
+            identity: instance.identity,
+            scrollOffsetY: doc.restorableOffsetY,
             isFollowingLiveBottom: doc.followState.isFollowingLiveBottom,
             heightCache: doc.layoutEngine.heightCache,
             measuredWidth: doc.layoutEngine.measuredWidth
@@ -1042,8 +1207,10 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
         touchLRU(instance.tabID, in: &savedLRU)
         while savedLRU.count > AppKitTranscriptLayoutMetrics.maxSavedTabStates {
             let evicted = savedLRU.removeFirst()
-            if evicted != activeTabID, liveInstances[evicted] == nil {
-                savedStates.removeValue(forKey: evicted)
+            savedStates.removeValue(forKey: evicted)
+            if liveInstances[evicted] == nil {
+                showCompressedHistoryByTabID.removeValue(forKey: evicted)
+                isTranscriptWindowExpandedByTabID.removeValue(forKey: evicted)
             }
         }
     }
@@ -1052,6 +1219,7 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
         while liveLRU.count > AppKitTranscriptLayoutMetrics.maxLiveTabsInMemory {
             guard let candidateIndex = liveLRU.firstIndex(where: { $0 != currentTabID }) else { break }
             let evictedID = liveLRU.remove(at: candidateIndex)
+            cachedDescriptorsByTabID.removeValue(forKey: evictedID)
             if let evicted = liveInstances.removeValue(forKey: evictedID) {
                 saveState(from: evicted)
                 evicted.documentView.disconnectActiveHostCallbacks()
@@ -1082,33 +1250,33 @@ final class AppKitTranscriptHostView: NSView {
     /// pass (caller performs the single authoritative `doc.update(...)` immediately after).
     func attachScrollView(for instance: AppKitTranscriptTabPool.TabInstance) {
         let scrollView = instance.scrollView
-        if hostedScrollView !== scrollView {
-            hostedScrollView?.removeFromSuperview()
-            scrollView.frame = bounds
-            scrollView.autoresizingMask = [.width, .height]
+        if hostedScrollView !== scrollView || scrollView.superview !== self {
+            if hostedScrollView?.superview === self { hostedScrollView?.removeFromSuperview() }
+            instance.documentView.setHostFrame(bounds)
+            scrollView.autoresizingMask = []
             addSubview(scrollView)
             hostedScrollView = scrollView
             hostedDocumentView = instance.documentView
             lastLayoutSize = bounds.size
-        } else if scrollView.frame != bounds {
-            scrollView.frame = bounds
+        } else {
+            instance.documentView.setHostFrame(bounds)
         }
     }
 
     func disconnectHostedDocument() {
-        hostedDocumentView?.disconnectActiveHostCallbacks()
-        hostedScrollView?.removeFromSuperview()
+        if hostedScrollView?.superview === self {
+            hostedDocumentView?.disconnectActiveHostCallbacks()
+            hostedScrollView?.removeFromSuperview()
+        }
         hostedScrollView = nil
         hostedDocumentView = nil
     }
 
     override func layout() {
         super.layout()
-        guard let scrollView = hostedScrollView else { return }
-        if scrollView.frame != bounds {
-            scrollView.frame = bounds
-        }
-        if abs(bounds.width - lastLayoutSize.width) > 0.5 || abs(bounds.height - lastLayoutSize.height) > 0.5 {
+        guard hostedScrollView?.superview === self else { return }
+        hostedDocumentView?.setHostFrame(bounds)
+        if bounds.size != lastLayoutSize {
             lastLayoutSize = bounds.size
             hostedDocumentView?.handleViewportSizeChanged()
         }
@@ -1118,10 +1286,14 @@ final class AppKitTranscriptHostView: NSView {
 struct AppKitTranscriptView: NSViewRepresentable {
     let tabID: UUID
     let tabPool: AppKitTranscriptTabPool
+    let identity: AppKitTranscriptTabPool.PresentationIdentity
+    let presentingHistory: Bool
+    let renderRevision: UUID
     let descriptors: [AppKitTranscriptRowDescriptor]
     let bottomClearance: CGFloat
     let hasLoadableOlderHistory: Bool
     let rowBuilder: (AppKitTranscriptRowID) -> AnyView?
+    let onDocumentUpdated: () -> Void
     let onMetricsChanged: (AppKitTranscriptDocumentView.MetricsReport) -> Void
     let onRequestAutoLoadOlderHistory: () -> Void
 
@@ -1132,30 +1304,25 @@ struct AppKitTranscriptView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: AppKitTranscriptHostView, context _: Context) {
-        let wasTabChanged = tabPool.activeTabID != tabID
-        let hadSavedState = tabPool.savedState(for: tabID)
-        let instance = tabPool.activateTab(tabID)
+        let instance = tabPool.activateTab(tabID, identity: identity, presentingHistory: presentingHistory)
         let doc = instance.documentView
-        let expectedTabID = tabID
-        let pool = tabPool
-        doc.onMetricsChanged = { report in
-            guard pool.activeTabID == expectedTabID else { return }
+        doc.onMetricsChanged = { [weak tabPool, weak instance, onMetricsChanged] report in
+            guard let instance, tabPool?.activeInstance === instance else { return }
             onMetricsChanged(report)
         }
-        doc.onRequestAutoLoadOlderHistory = {
-            guard pool.activeTabID == expectedTabID else { return }
+        doc.onRequestAutoLoadOlderHistory = { [weak tabPool, weak instance, onRequestAutoLoadOlderHistory] in
+            guard let instance, tabPool?.activeInstance === instance else { return }
             onRequestAutoLoadOlderHistory()
         }
         nsView.attachScrollView(for: instance)
-        if wasTabChanged, let saved = hadSavedState, !saved.isFollowingLiveBottom {
-            doc.restoreSavedOffset(saved.scrollOffsetY, isFollowingLiveBottom: false)
-        }
         doc.update(
             descriptors: descriptors,
             bottomClearance: bottomClearance,
             hasLoadableOlderHistory: hasLoadableOlderHistory,
+            renderRevision: renderRevision,
             rowBuilder: rowBuilder
         )
+        onDocumentUpdated()
     }
 
     static func dismantleNSView(_ nsView: AppKitTranscriptHostView, coordinator _: ()) {

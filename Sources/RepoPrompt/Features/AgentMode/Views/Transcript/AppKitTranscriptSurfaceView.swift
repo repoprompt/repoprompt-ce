@@ -45,8 +45,10 @@ struct AppKitTranscriptSurfaceView: View {
         }
     }
 
-    private struct PresentationChangeKey: Equatable {
+    struct PresentationChangeKey: Equatable {
         let tabID: UUID?
+        let history: AppKitTranscriptTabPool.PresentationIdentity?
+        let latestUserID: UUID?
         let revision: Int
         let isCompressedHistoryRevealed: Bool
         let isTranscriptWindowExpanded: Bool
@@ -54,6 +56,11 @@ struct AppKitTranscriptSurfaceView: View {
         let visibleRowCount: Int
         let lastRowID: UUID?
         let lastRowTextUTF8Count: Int
+
+        func hasNewUserTurn(since previous: Self) -> Bool {
+            history != nil && history == previous.history && tabID == previous.tabID
+                && latestUserID != nil && latestUserID != previous.latestUserID
+        }
     }
 
     private var presentationChangeKey: PresentationChangeKey {
@@ -61,6 +68,11 @@ struct AppKitTranscriptSurfaceView: View {
         let lastRow = presentation.visibleRows.last
         return PresentationChangeKey(
             tabID: presentation.tabID,
+            history: transcriptSnapshot.panePresentation == .transcript ? .init(
+                scope: transcriptSnapshot.paneTarget.scope,
+                sessionID: presentation.tabID.flatMap { detail.agentModeVM.sessions[$0]?.activeAgentSessionID }
+            ) : nil,
+            latestUserID: detail.latestTranscriptUserMessageID,
             revision: presentation.revision,
             isCompressedHistoryRevealed: presentation.isCompressedHistoryRevealed,
             isTranscriptWindowExpanded: presentation.isTranscriptWindowExpanded,
@@ -107,24 +119,16 @@ struct AppKitTranscriptSurfaceView: View {
         .onAppear {
             handleAppear()
         }
+        .onDisappear { tabPool.releaseLiveViews() }
         .onChange(of: detail.currentTabID) { oldTabID, newTabID in
             handleTabChange(from: oldTabID, to: newTabID)
         }
-        .onChange(of: presentationChangeKey) { _, _ in
-            handlePresentationChange()
-        }
-        .onChange(of: activePendingSubmission?.id) { _, newID in
-            guard let newID, let tabID = detail.currentTabID else { return }
-            if detail.lastPresentedPendingSendByTab[tabID] != newID {
-                detail.lastPresentedPendingSendByTab[tabID] = newID
-                tabPool.pinToLiveBottom()
-                tabPool.scrollToBottom(animated: false)
-                syncOverlayButtons()
-            }
+        .onChange(of: presentationChangeKey) { previous, current in
+            handlePresentationChange(from: previous, to: current)
         }
         .onReceive(detail.agentModeVM.notificationAttention.revealRequests) { tabID in
-            guard tabID == detail.currentTabID else { return }
-            tabPool.scrollToBottom(animated: false)
+            guard tabID == detail.currentTabID, let identity = presentationChangeKey.history else { return }
+            tabPool.activeHistory(tabID: tabID, identity: identity)?.scrollToBottom(animated: false)
         }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: AgentChatStressHarness.forceDetachRequestedNotification)) { notification in
@@ -138,13 +142,29 @@ struct AppKitTranscriptSurfaceView: View {
     private var primarySurface: some View {
         if let tabID = detail.currentTabID, usesAppKitTranscriptPane {
             let built = buildTranscriptRows(tabID: tabID)
+            let pending = activePendingSubmission.map {
+                AgentModeChatDetailView.PendingSendReveal(scope: detail.bottomRevealScope, submissionID: $0.id)
+            }
             AppKitTranscriptView(
                 tabID: tabID,
                 tabPool: tabPool,
+                identity: built.identity,
+                presentingHistory: transcriptSnapshot.panePresentation == .transcript,
+                renderRevision: built.revision,
                 descriptors: built.descriptors,
                 bottomClearance: max(24, detail.transcriptBottomClearance + 16),
                 hasLoadableOlderHistory: detail.hasLoadableOlderHistory,
                 rowBuilder: built.builder,
+                onDocumentUpdated: {
+                    guard let pending else { return }
+                    tabPool.revealPendingSend(
+                        pending,
+                        identity: built.identity,
+                        currentScope: detail.bottomRevealScope,
+                        activeTabID: detail.agentModeVM.currentTabID,
+                        destinationTabID: detail.agentModeVM.ui.composer.pendingSubmissions[pending.submissionID]?.destinationTabID
+                    )
+                },
                 onMetricsChanged: { report in
                     handleMetricsChanged(report)
                 },
@@ -211,6 +231,7 @@ struct AppKitTranscriptSurfaceView: View {
     }
 
     private func restorePerTabPresentationState(for tabID: UUID) {
+        guard transcriptSnapshot.panePresentation == .transcript, transcriptSnapshot.presentation.tabID == tabID else { return }
         let savedCompressed = tabPool.showCompressedHistoryByTabID[tabID]
             ?? detail.transcriptPresentation.isCompressedHistoryRevealed
         let savedWindowExpanded = tabPool.isTranscriptWindowExpandedByTabID[tabID]
@@ -226,13 +247,19 @@ struct AppKitTranscriptSurfaceView: View {
         detail.agentModeVM.setTranscriptWindowExpanded(tabID: tabID, isExpanded: savedWindowExpanded)
     }
 
-    private func handlePresentationChange() {
+    private func handlePresentationChange(from previous: PresentationChangeKey, to current: PresentationChangeKey) {
         let presentation = detail.transcriptPresentation
+        if current.history != nil, current.history != previous.history || current.tabID != previous.tabID {
+            // A new writer can occupy the same tab. Adopt its projection before
+            // deciding if older history is already expanded.
+            detail.presentation.showCompressedHistory = current.isCompressedHistoryRevealed
+            detail.isTranscriptWindowExpanded = current.isTranscriptWindowExpanded
+            detail.scrollEngine.historyPrepend.reset()
+        }
         detail.publishGroupingSnapshot()
 
-        let latestUserID = detail.latestTranscriptUserMessageID
-        let hadNewUserMessage = latestUserID != nil && latestUserID != detail.lastSeenUserMessageID
-        detail.lastSeenUserMessageID = latestUserID
+        let hadNewUserMessage = current.hasNewUserTurn(since: previous)
+        detail.lastSeenUserMessageID = current.latestUserID
         detail.scrollEngine.lastHandledTranscriptPresentation = presentation
 
         if hadNewUserMessage {
@@ -257,12 +284,7 @@ struct AppKitTranscriptSurfaceView: View {
     }
 
     private func handleAutoLoadOlderHistory() {
-        guard detail.hasLoadableOlderHistory else { return }
-        if detail.hasCollapsedHistoryRangeBlock {
-            detail.expandTranscriptWindowIfNeeded(preservingTopAnchor: true)
-        } else if detail.shouldShowStreamingHistoryIndicator {
-            detail.revealCompressedHistoryIfNeeded(userInitiated: true, preservingTopAnchor: true)
-        }
+        detail.loadOlderHistoryPreservingAnchor()
     }
 
     // MARK: - Navigation Actions
@@ -338,8 +360,8 @@ struct AppKitTranscriptSurfaceView: View {
         let isFollowing = tabPool.isFollowingLiveBottom
         let isNearBottom = isFollowing
             || metrics.distanceToBottom <= AgentModeChatDetailView.scrollButtonVisibilityThreshold
-        let showScrollToBottom = !isNearBottom
-        let showScrollToTop = detail.hasLoadableOlderHistory || metrics.visibleMinY > 120
+        let showScrollToBottom = !isFollowing
+        let showScrollToTop = detail.hasLoadableOlderHistory || metrics.visibleMinY > AppKitTranscriptLayoutMetrics.scrollToTopVisibilityThreshold
         let responseIDs = detail.navigableResponseBlockIDs
         let hasMultipleResponses = responseIDs.count >= 2
         let hasPreviousTarget = tabPool.previousResponseTargetIndex(for: responseIDs) != nil
@@ -367,6 +389,8 @@ struct AppKitTranscriptSurfaceView: View {
     // MARK: - Memoized Row Descriptor Construction
 
     private struct BuiltRows {
+        let identity: AppKitTranscriptTabPool.PresentationIdentity
+        let revision: UUID
         let descriptors: [AppKitTranscriptRowDescriptor]
         let builder: (AppKitTranscriptRowID) -> AnyView?
     }
@@ -374,7 +398,7 @@ struct AppKitTranscriptSurfaceView: View {
     private func buildTranscriptRows(tabID: UUID) -> BuiltRows {
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
-        let rowListContext = detail.makeAppKitRowListContext()
+        let rowListContext = detail.makeTranscriptRowListContext(blocks: detail.visibleTranscriptBlocks)
         let bulkRevision = detail.transcriptUI.disclosures.revision
         let fontPresetRaw = fontPreset
         let scheme = colorScheme
@@ -387,41 +411,21 @@ struct AppKitTranscriptSurfaceView: View {
             delegationRuntime.confirmations.pendingConfirmations(forTab: tabID, sessionID: $0).count
         } ?? 0
         let hasPendingDelegation = requestCount > 0 || confirmationCount > 0
-        var delegationHasher = Hasher()
-        delegationHasher.combine(tabID)
-        delegationHasher.combine(sessionID)
-        delegationHasher.combine(requestCount)
-        delegationHasher.combine(confirmationCount)
-        delegationHasher.combine(fontPresetRaw)
-        delegationHasher.combine(scheme)
-        let delegationFingerprint = delegationHasher.finalize()
-
-        let interactionCard = activeInteractionCardDescriptor(
-            runInteraction: runInteraction,
-            fontPreset: fontPresetRaw,
-            colorScheme: scheme
-        )
         let pendingSubmission = activePendingSubmission
-        let pendingFingerprint: Int = {
-            guard let pending = pendingSubmission else { return 0 }
-            var hasher = Hasher()
-            hasher.combine(pending.id)
-            hasher.combine(pending.text.utf8.count)
-            hasher.combine(pending.isChoosingWorkflow)
-            hasher.combine(detail.agentModeVM.ui.composer.props.isRoutingFreshTask)
-            hasher.combine(fontPresetRaw)
-            hasher.combine(scheme)
-            return hasher.finalize()
-        }()
 
         let showsHistoryBanner = detail.shouldShowStreamingHistoryIndicator
         let showsHistoryStartDivider = !showsHistoryBanner && detail.shouldShowBeginningOfRetainedHistoryIndicator
         let showsRunningIndicator = detail.shouldShowRunningIndicator
 
+        let identity = AppKitTranscriptTabPool.PresentationIdentity(scope: transcript.paneTarget.scope, sessionID: sessionID)
         let cacheKey = AppKitTranscriptTabPool.DescriptorCacheKey(
             tabID: tabID,
-            panePresentationHash: transcript.panePresentation == .transcript ? 1 : 0,
-            presentationRevision: transcript.presentationRevision,
+            transcript: transcript,
+            interaction: runInteraction,
+            renderContext: rowListContext.renderContext,
+            submission: pendingSubmission,
+            isRoutingFreshTask: detail.agentModeVM.ui.composer.props.isRoutingFreshTask,
+            identity: identity,
             bulkDisclosureRevision: bulkRevision,
             fontPresetRaw: fontPresetRaw.rawValue,
             isDarkScheme: scheme == .dark,
@@ -430,17 +434,16 @@ struct AppKitTranscriptSurfaceView: View {
             archivedBlockCount: transcript.presentation.archivedHistoryState.blockCount,
             showsHistoryStartDivider: showsHistoryStartDivider,
             showsRunningIndicator: showsRunningIndicator,
-            runningStatusText: runInteraction.runningStatusText,
-            activeRunStartedAt: runInteraction.activeAgentRunStartedAt,
-            delegationFingerprint: delegationFingerprint,
-            interactionCardFingerprint: interactionCard?.contentFingerprint ?? 0,
-            pendingSubmissionFingerprint: pendingFingerprint
+            delegationRequests: requestCount,
+            delegationConfirmations: confirmationCount
         )
 
+        let revision: UUID
         let descriptors: [AppKitTranscriptRowDescriptor]
         let entryByID: [AppKitTranscriptRowID: AgentTranscriptRenderEntries.Entry]
 
         if let cached = tabPool.cachedDescriptors(for: tabID, matching: cacheKey) {
+            revision = cached.revision
             descriptors = cached.descriptors
             entryByID = cached.entryByID
         } else {
@@ -451,27 +454,18 @@ struct AppKitTranscriptSurfaceView: View {
             builtEntries.reserveCapacity(entries.count)
 
             if showsHistoryBanner {
-                var hasher = Hasher()
-                hasher.combine(transcript.presentation.archivedHistoryState.blockCount)
-                hasher.combine(fontPresetRaw)
-                hasher.combine(scheme)
                 builtDescriptors.append(.init(
                     id: .historyBanner,
                     blockID: nil,
                     topSpacing: 0,
-                    estimatedHeight: 44,
-                    contentFingerprint: hasher.finalize()
+                    estimatedHeight: 44
                 ))
             } else if showsHistoryStartDivider {
-                var hasher = Hasher()
-                hasher.combine(fontPresetRaw)
-                hasher.combine(scheme)
                 builtDescriptors.append(.init(
                     id: .historyStartDivider,
                     blockID: nil,
                     topSpacing: 0,
-                    estimatedHeight: 32,
-                    contentFingerprint: hasher.finalize()
+                    estimatedHeight: 32
                 ))
             }
 
@@ -484,39 +478,31 @@ struct AppKitTranscriptSurfaceView: View {
                     } else {
                         entry.isFirstInBlock ? 12 : 8
                     }
-                    let fingerprint = rowFingerprint(
-                        for: entry,
-                        rowListContext: rowListContext,
-                        transcript: transcript,
-                        bulkRevision: bulkRevision,
-                        fontPreset: fontPresetRaw,
-                        colorScheme: scheme,
-                        windowFocused: windowFocused
-                    )
                     builtDescriptors.append(.init(
                         id: rowID,
                         blockID: entry.block.id,
                         topSpacing: topSpacing,
-                        estimatedHeight: estimatedHeight(for: entry),
-                        contentFingerprint: fingerprint
+                        estimatedHeight: estimatedHeight(for: entry)
                     ))
                 }
             }
 
+            if transcript.panePresentation == .runningOrWaiting,
+               let fallback = AgentTranscriptPanePresentation.runningOrWaitingFallback(
+                   isWaitingForInput: detail.isRunWaitingForInput,
+                   isRunIndicatorVisible: showsRunningIndicator,
+                   isInteractionCardVisible: detail.hasVisibleRunInteractionCard
+               )
+            {
+                builtDescriptors.append(.init(id: .runFallback(fallback), blockID: nil, topSpacing: 12, estimatedHeight: 24))
+            }
+
             if showsRunningIndicator {
-                var hasher = Hasher()
-                hasher.combine(runInteraction.runState)
-                hasher.combine(runInteraction.runningStatusText)
-                hasher.combine(runInteraction.activeAgentRunStartedAt)
-                hasher.combine(windowFocused)
-                hasher.combine(fontPresetRaw)
-                hasher.combine(scheme)
                 builtDescriptors.append(.init(
                     id: .runningIndicator,
                     blockID: nil,
                     topSpacing: 12,
-                    estimatedHeight: detail.runningIndicatorReservedHeight,
-                    contentFingerprint: hasher.finalize()
+                    estimatedHeight: detail.runningIndicatorReservedHeight
                 ))
             }
 
@@ -524,11 +510,10 @@ struct AppKitTranscriptSurfaceView: View {
                 id: .delegationApproval,
                 blockID: nil,
                 topSpacing: hasPendingDelegation ? 12 : 0,
-                estimatedHeight: hasPendingDelegation ? 140 : 0,
-                contentFingerprint: delegationFingerprint
+                estimatedHeight: hasPendingDelegation ? 140 : 0
             ))
 
-            if let card = interactionCard {
+            if let card = activeInteractionCardDescriptor(runInteraction: runInteraction) {
                 builtDescriptors.append(card)
             }
 
@@ -537,15 +522,13 @@ struct AppKitTranscriptSurfaceView: View {
                     id: .pendingSubmission(pending.id),
                     blockID: nil,
                     topSpacing: 12,
-                    estimatedHeight: 84,
-                    contentFingerprint: pendingFingerprint
+                    estimatedHeight: 84
                 ))
             }
 
-            tabPool.storeCachedDescriptors(
-                .init(key: cacheKey, descriptors: builtDescriptors, entryByID: builtEntries),
-                for: tabID
-            )
+            let cached = AppKitTranscriptTabPool.CachedDescriptors(key: cacheKey, descriptors: builtDescriptors, entryByID: builtEntries)
+            tabPool.storeCachedDescriptors(cached, for: tabID)
+            revision = cached.revision
             descriptors = builtDescriptors
             entryByID = builtEntries
         }
@@ -573,6 +556,8 @@ struct AppKitTranscriptSurfaceView: View {
                 view = AnyView(Self.makeEntryView(entry: entry, context: rowListContext, detail: capturedDetail))
             case .runningIndicator:
                 view = AnyView(capturedDetail.runningIndicator)
+            case let .runFallback(text):
+                view = AnyView(Text(text).font(fontPresetRaw.swiftUIFont(sizeAtNormal: 14, weight: .medium)).foregroundColor(.secondary))
             case .delegationApproval:
                 view = AnyView(
                     DelegationApprovalSlot(
@@ -594,7 +579,7 @@ struct AppKitTranscriptSurfaceView: View {
             return view.map { AnyView($0.modifier(TranscriptRowEnvironmentModifier(env: env))) }
         }
 
-        return BuiltRows(descriptors: descriptors, builder: builder)
+        return BuiltRows(identity: identity, revision: revision, descriptors: descriptors, builder: builder)
     }
 
     @ViewBuilder
@@ -660,189 +645,35 @@ struct AppKitTranscriptSurfaceView: View {
         }
     }
 
-    /// O(1) per historical row: never scans megabytes of completed transcript text on the MainActor.
-    /// Streaming items include full slice/text sensitivity so live edits update immediately.
-    private func rowFingerprint(
-        for entry: AgentTranscriptRenderEntries.Entry,
-        rowListContext: AgentTranscriptRowListContext,
-        transcript: AgentTranscriptUISnapshot,
-        bulkRevision: UInt64,
-        fontPreset: FontScalePreset,
-        colorScheme: ColorScheme,
-        windowFocused: Bool
-    ) -> Int {
-        var hasher = Hasher()
-        hasher.combine(fontPreset)
-        hasher.combine(colorScheme)
-        hasher.combine(bulkRevision)
-        if let item = entry.item, let chunk = entry.assistantChunk {
-            hasher.combine(item.id)
-            hasher.combine(chunk.slice.startUTF8)
-            hasher.combine(chunk.slice.endUTF8)
-            hasher.combine(chunk.isFirstChunk)
-            hasher.combine(chunk.isLastChunk)
-            hasher.combine(chunk.isLastChunk && item.isStreaming)
-            if item.isStreaming {
-                Self.combineUTF8Slice(
-                    of: item.text,
-                    startUTF8: chunk.slice.startUTF8,
-                    endUTF8: chunk.slice.endUTF8,
-                    into: &hasher
-                )
-            } else {
-                Self.combineBoundedText(item.text, into: &hasher)
-            }
-            if chunk.isLastChunk {
-                hasher.combine(item.text.utf8.count)
-                hasher.combine(item.reasoning?.utf8.count ?? -1)
-                Self.combineRuntimeFooter(transcript.runtimeFooterByItemID[item.id], into: &hasher)
-                hasher.combine(rowListContext.runContext.handoffDefaults != nil)
-                hasher.combine(windowFocused)
-            }
-        } else if let item = entry.item {
-            hasher.combine(item.id)
-            hasher.combine(item.kind)
-            if item.isStreaming {
-                hasher.combine(item.text)
-            } else {
-                Self.combineBoundedText(item.text, into: &hasher)
-            }
-            hasher.combine(item.reasoning?.utf8.count ?? -1)
-            hasher.combine(item.isStreaming)
-            hasher.combine(item.toolIsError)
-            hasher.combine(item.toolResultJSON?.utf8.count ?? -1)
-            hasher.combine(item.toolArgsJSON?.utf8.count ?? -1)
-            hasher.combine(transcript.presentation.rawToolResultPayloadRenderRevisionByItemID[item.id] ?? 0)
-            Self.combineBashLiveExecution(transcript.activeBashLiveExecutionByItemID[item.id], into: &hasher)
-            Self.combineRuntimeFooter(transcript.runtimeFooterByItemID[item.id], into: &hasher)
-            hasher.combine(item.id == rowListContext.renderContext.mostRecentEditID)
-            hasher.combine(item.id == rowListContext.renderContext.activeContextBuilderCallID)
-            hasher.combine(item.id == rowListContext.renderContext.activeContextBuilderResultID)
-            hasher.combine(rowListContext.renderContext.isContextBuilderQuestionActive)
-            hasher.combine(rowListContext.renderContext.interactionBlockerVisible)
-            hasher.combine(rowListContext.runContext.showRunScopedToolCancel(for: item, in: entry.block))
-            hasher.combine(rowListContext.runContext.handoffDefaults != nil)
-            hasher.combine(windowFocused)
-        } else {
-            hasher.combine(entry.block.id)
-            hasher.combine(entry.block.kind)
-            hasher.combine(entry.block.rows.count)
-            hasher.combine(entry.groupedChildren.count)
-            hasher.combine(entry.block.collapsedHistoryRange?.hiddenTurnCount ?? 0)
-            hasher.combine(entry.block.clusterSummary?.toolCount ?? 0)
-            hasher.combine(entry.block.clusterSummary?.containsRunningWork ?? false)
-            hasher.combine(entry.block.clusterSummary?.containsFailure ?? false)
-            let isExpanded = detail.isTranscriptBlockExpanded(entry.block)
-            hasher.combine(isExpanded)
-            if isExpanded {
-                hasher.combine(transcript.presentationRevision)
-            }
-        }
-        return hasher.finalize()
-    }
-
-    private static func combineUTF8Slice(
-        of text: String,
-        startUTF8: Int,
-        endUTF8: Int,
-        into hasher: inout Hasher
-    ) {
-        let utf8 = text.utf8
-        let clampedStart = max(0, min(startUTF8, utf8.count))
-        let clampedEnd = max(clampedStart, min(endUTF8, utf8.count))
-        let startIndex = utf8.index(utf8.startIndex, offsetBy: clampedStart)
-        let endIndex = utf8.index(utf8.startIndex, offsetBy: clampedEnd)
-        hasher.combine(clampedEnd - clampedStart)
-        if let slice = String(utf8[startIndex ..< endIndex]) {
-            hasher.combine(slice)
-        } else {
-            hasher.combine(text.utf8.count)
-        }
-    }
-
-    private static func combineBoundedText(_ text: String, into hasher: inout Hasher) {
-        let count = text.utf8.count
-        hasher.combine(count)
-        if count <= 128 {
-            hasher.combine(text)
-        } else {
-            hasher.combine(text.prefix(48))
-            hasher.combine(text.suffix(48))
-        }
-    }
-
-    private static func combineRuntimeFooter(_ footer: AgentMessageRuntimeFooter?, into hasher: inout Hasher) {
-        guard let footer else {
-            hasher.combine(false)
-            return
-        }
-        hasher.combine(true)
-        hasher.combine(footer.itemID)
-        hasher.combine(footer.anchorDate)
-        hasher.combine(footer.completedDate)
-        hasher.combine(footer.statusText)
-    }
-
-    private static func combineBashLiveExecution(_ state: AgentBashLiveExecutionState?, into hasher: inout Hasher) {
-        guard let state else {
-            hasher.combine(false)
-            return
-        }
-        hasher.combine(true)
-        hasher.combine(state.executionKey)
-        hasher.combine(state.statusWord)
-        hasher.combine(state.exitCode)
-        hasher.combine(state.output?.utf8.count ?? -1)
-        hasher.combine(state.isSummaryOnly)
-        hasher.combine(state.lastSignalAt)
-    }
-
     private func activeInteractionCardDescriptor(
-        runInteraction: AgentRunInteractionUISnapshot,
-        fontPreset: FontScalePreset,
-        colorScheme: ColorScheme
+        runInteraction: AgentRunInteractionUISnapshot
     ) -> AppKitTranscriptRowDescriptor? {
-        var hasher = Hasher()
-        hasher.combine(fontPreset)
-        hasher.combine(colorScheme)
-
         if let request = runInteraction.pendingCodexHookReview {
-            hasher.combine(request.id)
-            return .init(id: .interactionCard("codexHook:\(request.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 200, contentFingerprint: hasher.finalize())
+            return .init(id: .interactionCard("codexHook:\(request.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 200)
         }
         if let review = runInteraction.pendingApplyEditsReview {
-            hasher.combine(review.id)
-            return .init(id: .interactionCard("applyEdits:\(review.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 220, contentFingerprint: hasher.finalize())
+            return .init(id: .interactionCard("applyEdits:\(review.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 220)
         }
         if let mergeReview = runInteraction.pendingWorktreeMergeReview {
-            hasher.combine(mergeReview.id)
-            return .init(id: .interactionCard("worktreeMerge:\(mergeReview.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 220, contentFingerprint: hasher.finalize())
+            return .init(id: .interactionCard("worktreeMerge:\(mergeReview.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 220)
         }
         if let approval = runInteraction.pendingApproval {
-            hasher.combine(approval.id)
-            return .init(id: .interactionCard("approval:\(approval.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 180, contentFingerprint: hasher.finalize())
+            return .init(id: .interactionCard("approval:\(approval.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 180)
         }
         if let request = runInteraction.pendingPermissionsRequest {
-            hasher.combine(request.id)
-            return .init(id: .interactionCard("permissions:\(request.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 180, contentFingerprint: hasher.finalize())
+            return .init(id: .interactionCard("permissions:\(request.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 180)
         }
         if let request = runInteraction.pendingMCPElicitationRequest {
-            hasher.combine(request.id)
-            return .init(id: .interactionCard("mcpElicitation:\(request.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 200, contentFingerprint: hasher.finalize())
+            return .init(id: .interactionCard("mcpElicitation:\(request.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 200)
         }
         if let request = runInteraction.pendingUserInputRequest {
-            hasher.combine(request.id)
-            return .init(id: .interactionCard("userInput:\(request.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 220, contentFingerprint: hasher.finalize())
+            return .init(id: .interactionCard("userInput:\(request.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 220)
         }
         if let pendingAskUser = runInteraction.pendingAskUser {
-            hasher.combine(pendingAskUser.interaction.id)
-            hasher.combine(pendingAskUser.currentQuestionIndex)
-            hasher.combine(pendingAskUser.draftsByQuestionID)
-            return .init(id: .interactionCard("askUser:\(pendingAskUser.interaction.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 240, contentFingerprint: hasher.finalize())
+            return .init(id: .interactionCard("askUser:\(pendingAskUser.interaction.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 240)
         }
         if let conflict = runInteraction.activeWorktreeMergeConflict {
-            hasher.combine(conflict.id)
-            return .init(id: .interactionCard("mergeConflict:\(conflict.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 180, contentFingerprint: hasher.finalize())
+            return .init(id: .interactionCard("mergeConflict:\(conflict.id)"), blockID: nil, topSpacing: 12, estimatedHeight: 180)
         }
         return nil
     }

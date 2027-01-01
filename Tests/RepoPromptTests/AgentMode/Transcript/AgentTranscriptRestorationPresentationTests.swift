@@ -1670,6 +1670,17 @@ extension AgentTranscriptRestorationLifecycleTests {
 /// §4.2 provenance: a deliberately created fresh chat (bound, not yet durable) is welcome, never restoring.
 @MainActor
 extension AgentTranscriptRestorationLifecycleTests {
+    func testClearedFreshCarrierCannotPublishItsOldTranscript() async throws {
+        try await withSavedSelectedTab(bound: false) { fixture in
+            let session = fixture.viewModel.session(for: fixture.tabID)
+            let allocated = try XCTUnwrap(fixture.viewModel.test_ensureSessionBoundToTab(session))
+            fixture.viewModel.markSessionAsFreshlyCreated(session)
+            XCTAssertTrue(fixture.viewModel.canPresentDerivedTranscript(for: session))
+            XCTAssertTrue(fixture.manager.compareAndSetActiveAgentSessionID(expected: allocated, replacement: nil, forTabID: fixture.tabID))
+            XCTAssertFalse(fixture.viewModel.canPresentDerivedTranscript(for: session))
+        }
+    }
+
     func testFreshlyCreatedBoundChatIsWelcome() async throws {
         try await withSavedSelectedTab(bound: false) { fixture in
             let session = fixture.viewModel.session(for: fixture.tabID)

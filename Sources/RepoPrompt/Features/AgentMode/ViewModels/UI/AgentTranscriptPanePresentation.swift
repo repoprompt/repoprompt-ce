@@ -219,6 +219,14 @@ struct AgentTranscriptRetryTarget: Equatable {
     let sourceItemsRevision: Int
 }
 
+extension AgentSessionPresentationScope {
+    /// A refused transition can advance generation without replacing the transcript.
+    /// Only mounted content may use this comparison, never a pending action or load.
+    func sharesMaterializedTranscript(with other: Self) -> Bool {
+        owner == other.owner && tabID == other.tabID && sessionIdentity == other.sessionIdentity && binding == other.binding
+    }
+}
+
 /// Scope-qualified content facts captured from the current transcript projection.
 struct AgentTranscriptPaneContentFacts: Equatable {
     let scope: AgentSessionPresentationScope
@@ -236,10 +244,7 @@ struct AgentTranscriptPaneContentFacts: Equatable {
               case let .owner(owner) = target.owner,
               current.owner == owner
         else { return false }
-        return scope.owner == current.owner
-            && scope.tabID == current.tabID
-            && scope.sessionIdentity == current.sessionIdentity
-            && scope.binding == current.binding
+        return scope.sharesMaterializedTranscript(with: current)
     }
 
     init(scope: AgentSessionPresentationScope, hasUsableContent: Bool, hasArchivedHistory: Bool = false) {

@@ -320,64 +320,54 @@ extension AgentModeViewModel {
             }
             clearFreshTaskRoutingOwnership(ownership, submissions: submissions)
         }
+        // A settings edit invalidates the decision only. Cancellation or a change to the
+        // first-send destination invalidates the send, including any speculative retry.
+        guard !Task.isCancelled, claim.ownsInput(to: session), freshTaskRoutingEligibility(session: session, text: text) else {
+            return .blocked(message: Self.staleComposerSubmitTargetMessage)
+        }
         if let reusable, reusableRepromptRouting(reusable, approved: repromptedText, configuration: configuration, backendID: backendID, runtime: runtime) == nil {
             return await submitUserTurnAfterFreshTaskRouting(text: text, claim: claim, session: session, destinationTabID: destinationTabID, autoWorkflow: autoWorkflow, repromptedText: repromptedText)
         }
-        let candidates = stagedResult.candidates
-        let outcome = stagedResult.outcome
-        var routedAudit = AgentAutomationTurnAudit.Feature(
-            configured: true,
-            eligible: true,
-            judgmentRequested: stagedResult.judgmentRequested,
-            decision: .selected,
-            fallbackApplied: stagedResult.effortFallback,
-            usageBalancingReason: stagedResult.usageBalancingReason
-        )
-        let fallbackAudit = AgentAutomationTurnAudit.Feature(
-            configured: true,
-            eligible: true,
-            judgmentRequested: stagedResult.judgmentRequested,
-            decision: .fallback,
-            fallbackApplied: true
-        )
-
         let currentConfiguration = modelRouterSettingsStore.modelRouterConfiguration()
-        guard claim.ownsInput(to: session) else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
         guard currentConfiguration.revision == configuration.revision,
               stagedResult.usageBalancingReason == nil || currentConfiguration.usageBalancing == configuration.usageBalancing,
-              currentConfiguration.selectedBackendID == backendID,
-              freshTaskRoutingEligibility(session: session, text: text)
-        else { return await submitUserTurnAfterUsageBalancing(text: text, claim: claim, session: session, destinationTabID: destinationTabID, routerAudit: fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText) }
+              currentConfiguration.selectedBackendID == backendID
+        else {
+            return await submitUserTurnAfterUsageBalancing(
+                text: text, claim: claim, session: session, destinationTabID: destinationTabID,
+                routerAudit: stagedResult.fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText
+            )
+        }
 
-        switch outcome {
+        switch stagedResult.outcome {
         case let .selected(opaqueKey, _):
-            guard let selected = candidates.only(where: { $0.opaqueKey == opaqueKey }) else {
+            guard let selected = stagedResult.candidates.only(where: { $0.opaqueKey == opaqueKey }) else {
                 return await submitUserTurnAfterAutoEffort(
                     text: text, claim: claim, session: session, destinationTabID: destinationTabID,
-                    routerAudit: fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText
+                    routerAudit: stagedResult.fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText
                 )
             }
             let baseline = RoutedSelectionRollback(target: executableTarget(for: session), claudeEffortRaw: session.selectedClaudeEffortRaw)
             guard applyRoutingTarget(selected, to: session, policy: routing) else {
                 return await submitUserTurnAfterAutoEffort(
                     text: text, claim: claim, session: session, destinationTabID: destinationTabID,
-                    routerAudit: fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText
+                    routerAudit: stagedResult.fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText
                 )
             }
-            routedAudit.chosenModelRaw = selected.target.modelRaw
-            routedAudit.chosenEffortRaw = selected.target.reasoningEffortRaw
-            if routedAudit.usageBalancingReason != nil {
-                routedAudit.usageBalancingProviderRaw = selected.target.agentRaw
-            }
-            guard claim.ownsInput(to: session) else { restoreRoutingSelection(baseline, on: session)
+            let routedAudit = stagedResult.selectedAudit(for: selected.target)
+            guard claim.ownsInput(to: session) else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
+            guard !Task.isCancelled, freshTaskRoutingEligibility(session: session, text: text) else {
+                restoreRoutingSelection(baseline, on: session)
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             guard modelRouterSettingsStore.modelRouterConfiguration().revision == configuration.revision,
-                  routedAudit.usageBalancingReason == nil || modelRouterSettingsStore.usageBalancingConfiguration() == configuration.usageBalancing,
-                  freshTaskRoutingEligibility(session: session, text: text)
+                  routedAudit.usageBalancingReason == nil || modelRouterSettingsStore.usageBalancingConfiguration() == configuration.usageBalancing
             else {
                 restoreRoutingSelection(baseline, on: session)
-                return await submitUserTurnAfterAutoEffort(text: text, claim: claim, session: session, destinationTabID: destinationTabID, routerAudit: fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText)
+                return await submitUserTurnAfterAutoEffort(
+                    text: text, claim: claim, session: session, destinationTabID: destinationTabID,
+                    routerAudit: stagedResult.fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText
+                )
             }
             let result = await submitClaimedOrdinaryUserTurn(
                 text: text,
@@ -400,7 +390,7 @@ extension AgentModeViewModel {
         case .abstained, .failed:
             return await submitUserTurnAfterUsageBalancing(
                 text: text, claim: claim, session: session, destinationTabID: destinationTabID,
-                routerAudit: fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText
+                routerAudit: stagedResult.fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText
             )
         case .cancelled:
             return .blocked(message: "Model routing was cancelled.")
