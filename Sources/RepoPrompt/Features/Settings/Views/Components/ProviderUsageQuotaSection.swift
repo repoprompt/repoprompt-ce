@@ -303,11 +303,11 @@ struct ProviderUsageQuotaSection: View {
                 sourceState: .codex(enabled: settingsStore.codexUsageQuotaEnabled()),
                 consent: nil,
                 activateSource: {
-                    GlobalSettingsStore.shared.setCodexUsageQuotaEnabled(true)
+                    settingsStore.setCodexUsageQuotaEnabled(true)
                     CodexUsageQuotaRuntimeBridge.applyEnabled(true)
                 },
                 deactivateSource: {
-                    GlobalSettingsStore.shared.setCodexUsageQuotaEnabled(false)
+                    settingsStore.setCodexUsageQuotaEnabled(false)
                     CodexUsageQuotaRuntimeBridge.applyEnabled(false)
                 },
                 diagnosticsToggle: nil
@@ -315,8 +315,12 @@ struct ProviderUsageQuotaSection: View {
         case .antigravity:
             return ProviderUsageSectionConfiguration(
                 displayName: "Google Antigravity",
-                sourceSentence: "Runs agy usage --json when you click Refresh.",
-                detailLines: ["Requires agy 1.5.22 or newer and a Google sign-in in the CLI. Managed ACP alone cannot supply these limits.", "These readings are for the CLI’s account, which may differ from your Agent Mode account. Percentages and reset times are kept in memory until you disconnect or quit."],
+                sourceSentence: "Reads your Google Antigravity plan limits through agy usage --json.",
+                detailLines: [
+                    "Refreshes automatically while usage is on screen and the app is active (about every 10 minutes), after finished turns, and when you press Refresh. Pauses while the app is in the background.",
+                    "Requires agy 1.5.22 or newer and a Google sign-in in the CLI. Managed ACP alone cannot supply these limits.",
+                    "These readings are for the CLI’s account, which may differ from your Agent Mode account. Percentages and reset times are kept in memory until you disconnect or quit."
+                ],
                 sourceState: settingsStore.antigravityUsageQuotaEnabled() ? .active(deactivateTitle: "Disconnect") : .inactive(
                     activateTitle: "Connect Antigravity usage…",
                     explanation: "Connect the Antigravity CLI to check its weekly and five-hour limits.",
@@ -324,7 +328,7 @@ struct ProviderUsageQuotaSection: View {
                 ),
                 consent: ProviderUsageConsentCopy(
                     title: "Connect Antigravity usage?",
-                    message: "Refresh checks your installed agy for support and runs agy usage --json in a temporary folder. The CLI can load its global configuration and contact Google using its own sign-in, which may differ from Agent Mode. RepoPrompt does not read credentials, send prompts, or change CLI settings. Nothing runs automatically.",
+                    message: "RepoPrompt checks your installed agy for support and runs agy usage --json in a temporary folder while usage is shown and the app is active, after finished turns, and when you click Refresh. The CLI can load its global configuration and contact Google using its own sign-in, which may differ from Agent Mode. RepoPrompt does not read credentials, send prompts, or change CLI settings.",
                     confirmTitle: "Connect Antigravity usage"
                 ),
                 activateSource: { SettingsProviderRuntimeAccess.quota?.applyAntigravityUsageEnabled(true) },
@@ -332,7 +336,7 @@ struct ProviderUsageQuotaSection: View {
                 diagnosticsToggle: nil
             )
         case .claude:
-            var lines = ["Checks once after launch when usage is shown, and when you press Refresh. No periodic polling.", "Cached readings may be older than your current usage. Account identity is not verified.", "If Claude asks for helper-folder trust or sign-in, use Open Claude setup. Claude may retain its own normal session bookkeeping."]
+            var lines = ["Refreshes automatically while usage is on screen and the app is active (about every 10 minutes), after finished turns, and when you press Refresh. Pauses while the app is in the background.", "Cached readings may be older than your current usage. Account identity is not verified.", "If Claude asks for helper-folder trust or sign-in, use Open Claude setup. Claude may retain its own normal session bookkeeping."]
             if let claudeProfileID, !claudeProfileID.isEmpty {
                 lines.append("Profile: \((claudeProfileID as NSString).abbreviatingWithTildeInPath)")
             }

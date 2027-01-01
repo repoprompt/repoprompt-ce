@@ -17,23 +17,25 @@ enum AntigravityCLIUsageSource {
         _ context: ProviderQuotaReadContext,
         allowAdvisoryRead: Bool = false
     ) async throws -> ProviderQuotaSnapshot {
-        guard context.userInitiated || allowAdvisoryRead else { throw ProviderQuotaReadError.needsConsent }
+        if context.isAdvisory, !allowAdvisoryRead {
+            throw ProviderQuotaReadError.needsConsent
+        }
         try ProviderProcessLaunchPolicy.check()
         try Task.checkCancellation()
         // A login shell may put a different agy first. Always prefer the launcher
-        // Agent Mode actually uses, including for manual readings later seen by routing.
+        // Agent Mode actually uses, including for display readings later seen by routing.
         let command: String
         let routable: Bool
         if let installed = AntigravityCLILocator.installedCommand() {
             command = installed
             routable = true
         } else {
-            guard context.userInitiated else { throw ProviderQuotaReadError.antigravityCLIUnavailable }
+            guard !context.isAdvisory else { throw ProviderQuotaReadError.antigravityCLIUnavailable }
             let environment = await CLIEnvironmentCache.shared.environment(enableLogging: false)
-            guard let manual = AntigravityCLILocator.installedCommand(environment: environment) else {
+            guard let fallback = AntigravityCLILocator.installedCommand(environment: environment) else {
                 throw ProviderQuotaReadError.antigravityCLIUnavailable
             }
-            command = manual
+            command = fallback
             routable = false
         }
         return try await read(using: CLIProcessConfiguration(

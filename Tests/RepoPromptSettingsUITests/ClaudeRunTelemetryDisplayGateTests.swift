@@ -106,13 +106,10 @@ final class ClaudeRunTelemetryDisplayGateTests: XCTestCase {
 
         static func start(settings: GlobalSettingsStore, base: ProviderQuotaSnapshot, profile: String) async -> Pipeline {
             let store = ProviderQuotaUIStore(service: BaseSource(.loaded(base)), settingsProvider: { true }, freshnessInterval: 0)
+            store.setDisplayOverlayAllowed(settings.claudeUsageDisplayConsented(profileID: profile))
             store.activate()
             let telemetry = ClaudeRunRateLimitTelemetryService()
-            let bridge = ClaudeRunTelemetryDisplayBridge(
-                telemetry: telemetry,
-                store: store,
-                displayConsented: { settings.claudeUsageDisplayConsented(profileID: profile) }
-            )
+            let bridge = ClaudeRunTelemetryDisplayBridge(telemetry: telemetry, feed: store.feed)
             await telemetry.setEnabled(settings.claudeRunTelemetryRecordingEnabled(profileID: profile))
             return Pipeline(store: store, telemetry: telemetry, bridge: bridge, profile: profile)
         }
@@ -144,17 +141,14 @@ final class ClaudeRunTelemetryDisplayGateTests: XCTestCase {
         let now = Date()
         let source = BaseSource(.loaded(cliSnapshot(fiveHour: 42, weekly: nil, observedAt: now.addingTimeInterval(-600))))
         let store = ProviderQuotaUIStore(service: source, settingsProvider: { true }, freshnessInterval: 0)
+        store.setDisplayOverlayAllowed(settings.claudeUsageDisplayConsented(profileID: profile))
         store.activate()
         let baseShown = await waitUntil { store.indicatorState?.usedPercent == 42 }
         XCTAssertTrue(baseShown, "the CLI reading is shown before the run event")
 
         let telemetry = ClaudeRunRateLimitTelemetryService()
         let profile = profile
-        let bridge = ClaudeRunTelemetryDisplayBridge(
-            telemetry: telemetry,
-            store: store,
-            displayConsented: { settings.claudeUsageDisplayConsented(profileID: profile) }
-        )
+        let bridge = ClaudeRunTelemetryDisplayBridge(telemetry: telemetry, feed: store.feed)
         await telemetry.setEnabled(settings.claudeRunTelemetryRecordingEnabled(profileID: profile))
         if let lease = await telemetry.beginObservation(credentialProfileID: profile) {
             await telemetry.observe(.init(status: .allowed, rateLimitType: "five_hour", utilization: 0.61), lease: lease, observedAt: now)
@@ -227,14 +221,15 @@ final class ClaudeRunTelemetryDisplayGateTests: XCTestCase {
             self.status = status
         }
 
-        func subscribe() -> AsyncStream<ProviderQuotaStatus> {
-            let (stream, continuation) = AsyncStream<ProviderQuotaStatus>.makeStream()
-            continuation.yield(status)
+        func subscribe(_: ProviderUsageDemand) -> AsyncStream<ProviderUsageUpdate> {
+            let (stream, continuation) = AsyncStream<ProviderUsageUpdate>.makeStream()
+            continuation.yield(ProviderUsageUpdate(status: status, isReading: false))
             return stream
         }
 
         func setEnabled(_: Bool) {}
-        func refreshNow() {}
-        func refreshOnForeground() {}
+        func setAppActive(_: Bool) {}
+        func refresh(_: ProviderUsageRefreshTrigger) {}
+        func latestSnapshot() -> ProviderQuotaSnapshot? { status.snapshot }
     }
 }

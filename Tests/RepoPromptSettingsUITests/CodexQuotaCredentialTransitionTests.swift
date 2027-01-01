@@ -250,13 +250,13 @@ final class CodexQuotaCredentialTransitionTests: XCTestCase {
     func testExplicitRefreshAfterFailedReadReplacesTransportButAutomaticRefreshDoesNot() async {
         let harness = makeHarness(initial: Credential(accountID: "acct-123", token: 1, usedPercent: 40))
         await harness.service.setEnabled(true)
-        let stream = await harness.service.subscribe()
+        let stream = await harness.service.statusStream()
         let firstLoaded = await waitForLoaded(harness, account: "acct-123", percent: 40)
         XCTAssertTrue(firstLoaded)
 
         // Access revoked upstream: the denial is expected and keeps the previous value.
         harness.credentials.revoke(token: 1)
-        await harness.service.refreshNow()
+        await harness.service.refresh(.manual)
         let failed = await harness.service.test_status()
         XCTAssertEqual(reading(failed, now: harness.clock.now)?.percent, 40)
         guard case .failed = failed else { return XCTFail("expected a failed refresh with the previous value: \(failed)") }
@@ -264,14 +264,14 @@ final class CodexQuotaCredentialTransitionTests: XCTestCase {
 
         // Access restored / fresh sign-in written by another process.
         harness.credentials.set(Credential(accountID: "acct-123", token: 2, usedPercent: 55))
-        harness.clock.advance(by: CodexProviderQuotaService.foregroundRefreshMinimumGap + 1)
-        await harness.service.refreshAutomatically(didStart: nil)
+        harness.clock.advance(by: ProviderUsageRefreshPolicy.codexAppServer.automaticMinimumGap + 1)
+        await harness.service.refresh(.foreground)
         let afterAutomatic = await harness.service.test_status()
         guard case .failed = afterAutomatic else { return XCTFail("automatic refresh must reuse the transport: \(afterAutomatic)") }
         XCTAssertEqual(harness.transports.value, 1, "automatic refresh never replaces the transport")
 
         let readsBefore = await harness.service.test_readCount()
-        await harness.service.refreshNow()
+        await harness.service.refresh(.manual)
 
         let recovered = await waitForLoaded(harness, account: "acct-123", percent: 55)
         XCTAssertTrue(recovered, "explicit Refresh recovers after a failed read")
@@ -316,7 +316,7 @@ final class CodexQuotaCredentialTransitionTests: XCTestCase {
         for (label, establishedAccount) in [("different account", Optional("acct-B")), ("unknown account", nil)] {
             let harness = makeHarness(initial: Credential(accountID: "acct-A", token: 1, usedPercent: 30))
             await harness.service.setEnabled(true)
-            let stream = await harness.service.subscribe()
+            let stream = await harness.service.statusStream()
             let loaded = await waitForLoaded(harness, account: "acct-A", percent: 30)
             XCTAssertTrue(loaded, label)
 
@@ -337,7 +337,7 @@ final class CodexQuotaCredentialTransitionTests: XCTestCase {
     func testTransitionKeepsSameAccountReadingWhileReplacementReads() async {
         let harness = makeHarness(initial: Credential(accountID: "acct-A", token: 1, usedPercent: 30))
         await harness.service.setEnabled(true)
-        let stream = await harness.service.subscribe()
+        let stream = await harness.service.statusStream()
         let loaded = await waitForLoaded(harness, account: "acct-A", percent: 30)
         XCTAssertTrue(loaded)
 
@@ -358,7 +358,7 @@ final class CodexQuotaCredentialTransitionTests: XCTestCase {
     func testLaterSignOutWinsOverSignInReportedFromEarlierGeneration() async {
         let harness = makeHarness(initial: Credential(accountID: "acct-123", token: 1, usedPercent: 40))
         await harness.service.setEnabled(true)
-        let stream = await harness.service.subscribe()
+        let stream = await harness.service.statusStream()
         let loaded = await waitForLoaded(harness, account: "acct-123", percent: 40)
         XCTAssertTrue(loaded)
 
@@ -384,7 +384,7 @@ final class CodexQuotaCredentialTransitionTests: XCTestCase {
 
     func testTransitionStartsNoTransportWhileDisabledOrUnobserved() async {
         let disabled = makeHarness(initial: Credential(accountID: "acct-123", token: 1, usedPercent: 40))
-        let observer = await disabled.service.subscribe()
+        let observer = await disabled.service.statusStream()
         await disabled.service.handleManagedAuthenticationEstablished(accountID: "acct-123", authGeneration: 0)
         let disabledStatus = await disabled.service.test_status()
         XCTAssertEqual(disabledStatus, .disabled)

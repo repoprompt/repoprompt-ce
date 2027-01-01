@@ -57,6 +57,8 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
         // A 5-hour window's horizon is 75 minutes; two hours later the reading is aged.
         clock.advance(by: 2 * 3600)
         store.revalidateFreshness()
+        let aged = await waitUntil { store.indicatorState?.freshness == .stale }
+        XCTAssertTrue(aged)
 
         let state = store.indicatorState
         XCTAssertNotNil(state, "an aged reading must stay visible rather than vanish")
@@ -77,6 +79,8 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
 
         clock.advance(by: 90 * 60)
         store.revalidateFreshness()
+        let resetPassed = await waitUntil { store.indicatorState?.freshness == .resetPassed }
+        XCTAssertTrue(resetPassed)
 
         XCTAssertNotNil(store.indicatorState, "a passed reset keeps the last value visible")
         XCTAssertEqual(store.indicatorState?.usedPercent, 80)
@@ -160,9 +164,9 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
         store.deactivate()
     }
 
-    // MARK: - Stale-triggered automatic refresh
+    // MARK: - Service-driven automatic refresh
 
-    func testStalenessTriggersExactlyOneAutomaticReadPerFifteenMinuteGap() async {
+    func testDisplayCadenceRefreshesOncePerAutomaticGap() async {
         let clock = MutableClock(start)
         let reader = Reader(clock: clock, age: 3 * 3600)
         let (store, service) = await makeLiveStore(reader: reader, clock: clock)
@@ -172,34 +176,26 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
         let shown = await waitUntil { store.indicatorState != nil }
         XCTAssertTrue(shown)
 
-        // Stale immediately, but the last attempt was just now.
-        store.revalidateFreshness()
-        await settleAutomaticRefresh(store)
+        // Aged immediately, but inside Claude's 5-minute automatic minimum gap.
+        clock.advance(by: 4 * 60)
+        await settle()
         var count = await reader.count
-        XCTAssertEqual(count, 1, "a tick within the automatic gap issues no read")
+        XCTAssertEqual(count, 1, "inside the automatic gap the display cadence issues no read")
 
-        clock.advance(by: 16 * 60)
-        store.revalidateFreshness()
+        // Past the 5-minute automatic gap: the service's off-main loop admits one read.
+        clock.advance(by: 2 * 60)
         let refreshed = await waitUntil { await reader.count == 2 }
-        XCTAssertTrue(refreshed, "a stale reading past the gap triggers one automatic read")
-        await settleAutomaticRefresh(store)
+        XCTAssertTrue(refreshed, "past the gap the off-main cadence refreshes automatically")
 
-        // Each tick runs to completion, so every one is a real admission attempt.
-        for _ in 0 ..< 3 {
-            store.revalidateFreshness()
-            await settleAutomaticRefresh(store)
-        }
-        clock.advance(by: 10 * 60)
-        store.revalidateFreshness()
-        await settleAutomaticRefresh(store)
+        // Repeated ticks inside the next 5 minutes issue nothing.
+        clock.advance(by: 4 * 60)
+        await settle()
         count = await reader.count
-        XCTAssertEqual(count, 2, "repeated ticks inside fifteen minutes issue nothing")
+        XCTAssertEqual(count, 2, "no second read inside the automatic gap")
 
-        clock.advance(by: 6 * 60)
-        store.revalidateFreshness()
+        clock.advance(by: 2 * 60)
         let again = await waitUntil { await reader.count == 3 }
         XCTAssertTrue(again)
-        await settleAutomaticRefresh(store)
         store.deactivate()
         await service.shutdown()
     }
@@ -207,7 +203,10 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
     func testFailureBackoffAndInFlightReadSuppressAutomaticRefresh() async {
         let clock = MutableClock(start)
         let reader = Reader(clock: clock, age: 3 * 3600)
-        let (store, service) = await makeLiveStore(reader: reader, clock: clock, automaticInterval: 30)
+        var policy = ProviderUsageRefreshPolicy.claudeCLI
+        policy.automaticMinimumGap = 30
+        policy.displayMaximumAge = 30
+        let (store, service) = await makeLiveStore(reader: reader, clock: clock, policy: policy)
         store.activate()
         let primed = await waitUntil { await reader.count == 1 }
         XCTAssertTrue(primed)
@@ -216,75 +215,71 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
 
         await reader.setMode(.fail)
         clock.advance(by: 31)
-        store.revalidateFreshness()
         let failedRead = await waitUntil { await reader.count == 2 }
         XCTAssertTrue(failedRead)
         let failedState = await waitUntil { store.indicatorState?.refreshFailed == true }
         XCTAssertTrue(failedState)
         XCTAssertEqual(store.indicatorState?.usedPercent, 42, "a failed refresh keeps the figure")
-        await settleAutomaticRefresh(store)
 
         // First failure backs off 60s; the 30s gap alone would admit a read.
         clock.advance(by: 45)
-        store.revalidateFreshness()
-        await settleAutomaticRefresh(store)
+        await settle()
         var count = await reader.count
         XCTAssertEqual(count, 2, "failure backoff suppresses the automatic read")
 
         await reader.setMode(.succeed)
         clock.advance(by: 20)
-        store.revalidateFreshness()
         let recovered = await waitUntil { await reader.count == 3 }
         XCTAssertTrue(recovered, "after backoff the automatic read resumes")
         let cleared = await waitUntil { store.indicatorState?.refreshFailed == false }
         XCTAssertTrue(cleared, "a successful read clears the failed state")
-        // The recovery cycle must finish before the next tick, or that tick is coalesced away.
-        await settleAutomaticRefresh(store)
 
         await reader.setMode(.hold)
         clock.advance(by: 31)
-        store.revalidateFreshness()
         let held = await waitUntil { await reader.count == 4 }
-        XCTAssertTrue(held, "the next stale tick admits one read")
+        XCTAssertTrue(held, "the next tick admits one read")
         let updating = await waitUntil { store.indicatorState?.isUpdating == true }
         XCTAssertTrue(updating, "an admitted read shows updating in place")
+        var coalesced: [Task<Void, Never>] = []
         for _ in 0 ..< 3 {
             clock.advance(by: 31)
-            store.revalidateFreshness()
-            store.refreshOnForeground()
+            coalesced.append(Task { await service.refresh(.foreground) })
         }
         await settle()
         count = await reader.count
         XCTAssertEqual(count, 4, "an in-flight read is never duplicated")
         await reader.release()
+        for task in coalesced {
+            await task.value
+        }
         let done = await waitUntil { store.indicatorState?.isUpdating == false }
         XCTAssertTrue(done)
-        await settleAutomaticRefresh(store)
         store.deactivate()
         await service.shutdown()
     }
 
-    func testForegroundRoutesThroughTheStaleGate() async {
+    func testBecomingActiveRefreshesOnlyAReadingOlderThanTheDisplayAge() async {
         let clock = MutableClock(start)
         let reader = Reader(clock: clock, age: 0)
-        let (store, service) = await makeLiveStore(reader: reader, clock: clock)
+        let (store, service) = await makeLiveStore(reader: reader, clock: clock, fastCadence: false)
         store.activate()
         let primed = await waitUntil { await reader.count == 1 }
         XCTAssertTrue(primed)
         let shown = await waitUntil { store.indicatorState != nil }
         XCTAssertTrue(shown)
 
-        clock.advance(by: 20 * 60)
-        store.refreshOnForeground()
+        await service.setAppActive(false)
+        clock.advance(by: 4 * 60)
+        await service.setAppActive(true)
         await settle()
         var count = await reader.count
         XCTAssertEqual(count, 1, "a fresh reading spends no read on foreground")
 
-        clock.advance(by: 2 * 3600)
-        store.refreshOnForeground()
+        await service.setAppActive(false)
+        clock.advance(by: 11 * 60)
+        await service.setAppActive(true)
         let refreshed = await waitUntil { await reader.count == 2 }
-        XCTAssertTrue(refreshed, "a stale reading refreshes on foreground instead of being a no-op")
-        await settleAutomaticRefresh(store)
+        XCTAssertTrue(refreshed, "a reading past displayMaximumAge refreshes on foreground")
         count = await reader.count
         XCTAssertEqual(count, 2)
         store.deactivate()
@@ -301,14 +296,20 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
 
         let changes = IndicatorChanges(ProviderQuotaIndicatorStore(store: store))
         await reader.setPercent(55)
-        clock.advance(by: 2 * 3600)
-        store.revalidateFreshness()
+        await reader.setMode(.hold)
+        // Past Claude's 10-minute display age (far below the 75-minute window horizon).
+        clock.advance(by: 11 * 60)
+        let updating = await waitUntil { store.indicatorState?.isUpdating == true }
+        XCTAssertTrue(updating, "automatic refresh shows updating in place")
+        await reader.setMode(.succeed)
+        await reader.release()
+
         let refreshed = await waitUntil {
-            !store.isAutomaticRefreshPending && store.indicatorState?.usedPercent == 55 && store.indicatorState?.isUpdating == false
+            store.indicatorState?.usedPercent == 55 && store.indicatorState?.isUpdating == false
         }
 
-        XCTAssertTrue(refreshed, "the stale reading is replaced in place")
-        XCTAssertEqual(store.indicatorState?.freshness, .fresh, "a successful refresh clears stale")
+        XCTAssertTrue(refreshed, "the reading is replaced in place")
+        XCTAssertEqual(store.indicatorState?.freshness, .fresh)
         XCTAssertTrue(changes.previousStates.contains { $0?.isUpdating == true })
         XCTAssertFalse(changes.previousStates.contains(nil), "the pill never disappears during a refresh cycle")
         store.deactivate()
@@ -327,9 +328,8 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
         let shown = await waitUntil { store.indicatorState != nil }
         XCTAssertTrue(shown)
 
-        clock.advance(by: 5 * 60)
-        store.revalidateFreshness()
-        await settleAutomaticRefresh(store)
+        clock.advance(by: 2 * 60)
+        await settle()
         var count = await reader.count
         XCTAssertEqual(count, 1, "the automatic gap still holds")
 
@@ -344,8 +344,7 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
         store.refresh()
         XCTAssertEqual(store.indicatorState?.isUpdating, true, "manual refresh shows updating in place")
         store.refresh()
-        store.revalidateFreshness()
-        let direct = Task { await service.refreshNow() }
+        let direct = Task { await service.refresh(.manual) }
         await settle()
         count = await reader.count
         XCTAssertEqual(count, 3, "one read at a time")
@@ -354,7 +353,6 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
         await direct.value
         let released = await waitUntil { !store.isRefreshing }
         XCTAssertTrue(released)
-        await settleAutomaticRefresh(store)
         count = await reader.count
         XCTAssertEqual(count, 3)
         store.deactivate()
@@ -363,39 +361,40 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
 
     // MARK: - Claude SDK display overlay
 
-    func testSDKOverlayRefreshesTheDisplayOnlyAndSavesACLIRead() async throws {
+    func testSDKOverlayRefreshesTheDisplayOnlyWhenConsented() async throws {
         let clock = MutableClock(start)
         let reader = Reader(clock: clock, age: 0)
-        let (store, service) = await makeLiveStore(reader: reader, clock: clock)
+        let (store, service) = await makeLiveStore(reader: reader, clock: clock, fastCadence: false)
+        store.setDisplayOverlayAllowed(true)
         store.activate()
         let shown = await waitUntil { store.indicatorState != nil }
         XCTAssertTrue(shown)
 
         clock.advance(by: 2 * 3600)
         try store.applyDisplayOverlay(sdkSnapshot(utilization: 0.61, observedAt: clock.now, profile: "profile"))
-        XCTAssertEqual(store.indicatorState?.usedPercent, 61, "a newer same-profile SDK reading updates the pill")
+        let overlaid = await waitUntil { store.indicatorState?.usedPercent == 61 }
+        XCTAssertTrue(overlaid, "a newer same-profile SDK reading updates the pill")
         XCTAssertEqual(store.indicatorState?.freshness, .fresh)
-
-        store.revalidateFreshness()
-        XCTAssertFalse(store.isAutomaticRefreshPending, "a display kept current by telemetry requests no refresh")
-        await settle()
-        let count = await reader.count
-        XCTAssertEqual(count, 1, "telemetry kept the display current, so no CLI read is spent")
 
         let latest = await service.latestSnapshot()
         XCTAssertEqual(latest?.buckets.first?.window(role: "five_hour")?.percent?.rawValue, 42, "the service snapshot is untouched")
         XCTAssertFalse(ProviderUsageBalancePolicy.reading(latest, now: clock.now).known, "balancing still sees a stale, unknown reading")
 
         try store.applyDisplayOverlay(sdkSnapshot(utilization: 0.99, observedAt: clock.now.addingTimeInterval(60), profile: "/other/.claude"))
+        await settle()
         XCTAssertNotEqual(store.indicatorState?.usedPercent, 99, "another profile's run never reaches the pill")
         XCTAssertNotNil(store.indicatorState)
+
+        store.setDisplayOverlayAllowed(false)
+        let reverted = await waitUntil { store.indicatorState?.usedPercent == 42 }
+        XCTAssertTrue(reverted, "revoking overlay consent restores the underlying CLI reading")
         store.deactivate()
         await service.shutdown()
     }
 
     // MARK: - Grouped detail buckets (Antigravity)
 
-    func testDetailBucketStorePublishesPerGroupStatesAndNeverTriggersAutomaticRefresh() async throws {
+    func testDetailBucketStoreAutoRefreshesAntigravityGroupsAtBoundedDisplayCadence() async throws {
         let clock = MutableClock(start)
         let formatter = ISO8601DateFormatter()
         let weeklyReset = formatter.string(from: start.addingTimeInterval(300_000))
@@ -408,15 +407,15 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
             {"id":"3p-5h","window":"5h","remaining_fraction":1.0}
         ]}]}}}
         """.utf8)
-        let agySnapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: data, at: start))
-        let manualReader = SnapshotReader(snapshot: agySnapshot)
+        let reader = SnapshotReader {
+            try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: data, at: clock.now))
+        }
+        var policy = ProviderUsageRefreshPolicy.antigravityCLI
+        policy.evaluationInterval = 0.02
         let service = ProviderAccountQuotaService(
-            automaticInterval: 30,
-            manualInterval: 0,
-            periodicReads: false,
-            manualOnly: true,
+            policy: policy,
             now: { clock.now },
-            read: { _ in await manualReader.read() }
+            read: { _ in try await reader.read() }
         )
         await service.setEnabled(true)
         let store = ProviderQuotaUIStore(
@@ -429,34 +428,30 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
         let indicator = ProviderQuotaIndicatorStore(store: store)
         store.activate()
 
-        let idleShown = await waitUntil { indicator.state?.freshness == .unavailable }
-        XCTAssertTrue(idleShown, "grouped provider keeps its details entry point before first manual read")
-        XCTAssertTrue(indicator.bucketIndicatorStates.isEmpty)
-        let initialReads = await manualReader.count
-        XCTAssertEqual(initialReads, 0, "manualOnly source never launches in the background")
-
-        await manualReader.setHold(true)
-        store.refresh()
-        XCTAssertEqual(indicator.state?.isUpdating, true, "details entry dims while manual refresh is in flight")
-        await manualReader.release()
-
         let loaded = await waitUntil {
             indicator.bucketIndicatorStates[AntigravityUsageGroup.gemini.bucketID]?.usedPercent == 18
                 && indicator.state?.isUpdating == false
         }
-        XCTAssertTrue(loaded)
+        XCTAssertTrue(loaded, "grouped provider auto-loads on display activation without manual click")
         XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.gemini.bucketID]?.shortWindowPercent, 1)
         XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.thirdParty.bucketID]?.usedPercent, 0)
         XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.thirdParty.bucketID]?.shortWindowPercent, 0)
+        let initialReads = await reader.count
+        XCTAssertEqual(initialReads, 1)
 
-        // Aging unattributed buckets updates freshness in place but never triggers an automatic read.
-        clock.advance(by: 3 * 24 * 3600)
-        store.revalidateFreshness()
-        await settle()
-        XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.gemini.bucketID]?.freshness, .resetPassed)
-        XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.thirdParty.bucketID]?.freshness, .stale)
-        let readsAfterAging = await manualReader.count
-        XCTAssertEqual(readsAfterAging, 1)
+        // Past Antigravity's 10-minute display age (not 42 hours for a weekly window), it auto-refreshes.
+        clock.advance(by: 11 * 60)
+        let autoRefreshed = await waitUntil { await reader.count == 2 }
+        XCTAssertTrue(autoRefreshed, "Antigravity groups auto-refresh at the 10-minute display cadence")
+
+        await reader.setHold(true)
+        clock.advance(by: 20)
+        store.refresh()
+        XCTAssertEqual(indicator.state?.isUpdating, true, "details entry dims while manual refresh is in flight")
+        XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.gemini.bucketID]?.isUpdating, true)
+        await reader.release()
+        let manualDone = await waitUntil { await reader.count == 3 && !store.isRefreshing }
+        XCTAssertTrue(manualDone)
 
         store.setEnabled(false)
         XCTAssertNil(indicator.state)
@@ -466,13 +461,13 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
     }
 
     private actor SnapshotReader {
-        private let snapshot: ProviderQuotaSnapshot
+        private let makeSnapshot: @Sendable () throws -> ProviderQuotaSnapshot
         private(set) var count = 0
         private var hold = false
         private var held: [CheckedContinuation<Void, Never>] = []
 
-        init(snapshot: ProviderQuotaSnapshot) {
-            self.snapshot = snapshot
+        init(_ makeSnapshot: @escaping @Sendable () throws -> ProviderQuotaSnapshot) {
+            self.makeSnapshot = makeSnapshot
         }
 
         func setHold(_ hold: Bool) {
@@ -486,12 +481,12 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
             pending.forEach { $0.resume() }
         }
 
-        func read() async -> ProviderQuotaSnapshot {
+        func read() async throws -> ProviderQuotaSnapshot {
             count += 1
             if hold {
                 await withCheckedContinuation { held.append($0) }
             }
-            return snapshot
+            return try makeSnapshot()
         }
     }
 
@@ -578,11 +573,15 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
     private func makeLiveStore(
         reader: Reader,
         clock: MutableClock,
-        automaticInterval: TimeInterval = 900
+        policy customPolicy: ProviderUsageRefreshPolicy? = nil,
+        fastCadence: Bool = true
     ) async -> (ProviderQuotaUIStore, ProviderAccountQuotaService) {
+        var policy = customPolicy ?? .claudeCLI
+        if fastCadence {
+            policy.evaluationInterval = 0.02
+        }
         let service = ProviderAccountQuotaService(
-            automaticInterval: automaticInterval,
-            periodicReads: false,
+            policy: policy,
             now: { clock.now },
             read: { _ in try await reader.read() }
         )
@@ -593,13 +592,6 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
 
     private func settle() async {
         try? await Task.sleep(nanoseconds: 100_000_000)
-    }
-
-    /// Waits until the store's automatic refresh request (admitted or rejected) has returned,
-    /// so the next tick is a fresh admission attempt rather than coalesced into this one.
-    private func settleAutomaticRefresh(_ store: ProviderQuotaUIStore, file: StaticString = #filePath, line: UInt = #line) async {
-        let idle = await waitUntil { !store.isAutomaticRefreshPending }
-        XCTAssertTrue(idle, "automatic refresh did not settle", file: file, line: line)
     }
 
     private func waitUntil(timeout: TimeInterval = 3, _ condition: @MainActor () async -> Bool) async -> Bool {
@@ -632,28 +624,29 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
     }
 
     private actor ScriptedSource: ProviderQuotaObserving {
-        private var continuation: AsyncStream<ProviderQuotaStatus>.Continuation?
+        private var continuation: AsyncStream<ProviderUsageUpdate>.Continuation?
         private var current: ProviderQuotaStatus = .idle
         private(set) var manualReads = 0
 
-        func subscribe() -> AsyncStream<ProviderQuotaStatus> {
-            let (stream, continuation) = AsyncStream<ProviderQuotaStatus>.makeStream()
+        func subscribe(_: ProviderUsageDemand) -> AsyncStream<ProviderUsageUpdate> {
+            let (stream, continuation) = AsyncStream<ProviderUsageUpdate>.makeStream()
             self.continuation = continuation
-            continuation.yield(current)
+            continuation.yield(ProviderUsageUpdate(status: current, isReading: false))
             return stream
         }
 
         func emit(_ status: ProviderQuotaStatus) {
             current = status
-            continuation?.yield(status)
+            continuation?.yield(ProviderUsageUpdate(status: status, isReading: false))
         }
 
         func setEnabled(_: Bool) {}
-        func refreshNow() {
-            manualReads += 1
+        func setAppActive(_: Bool) {}
+        func refresh(_ trigger: ProviderUsageRefreshTrigger) {
+            if trigger == .manual { manualReads += 1 }
         }
 
-        func refreshOnForeground() {}
+        func latestSnapshot() -> ProviderQuotaSnapshot? { current.snapshot }
     }
 
     actor Reader {

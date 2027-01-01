@@ -311,17 +311,17 @@ final class ProviderUsageBalancerTests: XCTestCase {
         )
     }
 
-    func testManualOnlyServiceWithAdvisoryOptInPermitsOnlyApprovedAdvisoryReads() async throws {
+    func testPassiveServicePermitsOnlyApprovedAdvisoryReads() async throws {
         let reads = OSAllocatedUnfairLock(initialState: 0)
         let expected = try snapshot(25)
-        let service = ProviderAccountQuotaService(manualOnly: true, allowsAdvisoryReads: true, read: { _ in
+        let service = ProviderAccountQuotaService(policy: .antigravityCLI, read: { _ in
             reads.withLock { $0 += 1 }
             return expected
         })
         await service.setEnabled(true)
-        let stream = await service.subscribe()
-        await service.refreshOnForeground()
-        XCTAssertEqual(reads.withLock { $0 }, 0, "Manual-only display contract keeps startup and foreground reads at zero")
+        let stream = await service.subscribe(.passive)
+        await service.refresh(.foreground)
+        XCTAssertEqual(reads.withLock { $0 }, 0, "Passive routing lease keeps startup and foreground reads at zero")
         await service.refreshForAdvisory { false }
         XCTAssertEqual(reads.withLock { $0 }, 0)
         await service.refreshForAdvisory { true }

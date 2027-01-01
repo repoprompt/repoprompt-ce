@@ -91,4 +91,44 @@ final class ClaudeProviderQuotaTests: XCTestCase {
         await service.invalidate()
         await service.shutdown()
     }
+
+    func testEachObservedRunReportsItsCompletionOnceAndLateEventsAreIgnored() async throws {
+        let service = ClaudeRunRateLimitTelemetryService()
+        await service.setEnabled(true)
+        let completions = await service.runCompletions()
+        let counter = CompletionCounter()
+        let counting = Task {
+            for await _ in completions {
+                await counter.increment()
+            }
+        }
+
+        let retiredOptional = await service.beginObservation(credentialProfileID: "profile")
+        let retired = try XCTUnwrap(retiredOptional)
+        let currentOptional = await service.beginObservation(credentialProfileID: "profile")
+        let current = try XCTUnwrap(currentOptional)
+        for lease in [retired, current, current] {
+            await service.endObservation(lease: lease)
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let count = await counter.value
+        XCTAssertEqual(count, 2, "both runs report their end (the overlapped one too); a repeated end reports nothing")
+        counting.cancel()
+
+        await service.observe(.init(status: .allowed, rateLimitType: "five_hour", utilization: 0.4), lease: current, observedAt: now)
+        let statusStream = await service.subscribe()
+        var statuses = statusStream.makeAsyncIterator()
+        let afterEnd = await statuses.next()
+        XCTAssertEqual(afterEnd, .idle, "events after the run ended are ignored")
+        await service.shutdown()
+    }
+
+    private actor CompletionCounter {
+        private(set) var value = 0
+        func increment() {
+            value += 1
+        }
+    }
 }

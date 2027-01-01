@@ -1,6 +1,6 @@
 import Foundation
 
-// SEARCH-HELPER: codex quota service, account rate limits, observe-only, opt-in, no polling
+// SEARCH-HELPER: codex quota service, account rate limits, observe-only, opt-in, display cadence
 //
 // Account-scoped Codex usage quota service.
 //
@@ -12,17 +12,20 @@ import Foundation
 //
 // Cost discipline:
 //  - Nothing starts unless the feature is explicitly enabled AND something is observing.
-//  - There is no timer and no polling loop. Refresh is notification-driven, plus bounded
-//    lifecycle triggers (first observer, explicit user refresh, foreground after a gap).
+//  - Reads come from bounded triggers (first observer, explicit user refresh, foreground,
+//    post-turn activity, advisory) and the shared display cadence (`displayMaximumAge` = 5 min
+//    while active and visible), all admitted by `ProviderUsageAdmission` +
+//    `ProviderUsageRefreshPolicy.codexAppServer`, and idle while the app is out of focus.
 //  - Reads are single-flighted; a read already in flight is awaited rather than duplicated.
 //  - Publication is equality-gated: an unchanged merged snapshot publishes nothing.
 //
 // Acquisition is observe-only. Cached facts are reusable; routing policy is a separate consumer.
 
 package actor CodexProviderQuotaService: ProviderQuotaObserving {
-    /// Minimum gap before a foreground trigger is allowed to spend a read.
-    package static let foregroundRefreshMinimumGap: TimeInterval = 5 * 60
+    /// Minimum gap before an automatic trigger is allowed to spend a read.
+    package static let foregroundRefreshMinimumGap: TimeInterval = ProviderUsageRefreshPolicy.codexAppServer.automaticMinimumGap
 
+    package nonisolated let policy: ProviderUsageRefreshPolicy
     private let clientFactory: @Sendable () -> any CodexQuotaAppServerClient
     private let accountIDProvider: @Sendable () async -> String?
     private let requestTimeout: TimeInterval
@@ -32,9 +35,11 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
     private struct InFlightRead {
         let id: UUID
         let task: Task<Void, Never>
+        let previousAttempt: Date?
     }
 
     private var isEnabled = false
+    private var appActive = true
     private var client: (any CodexQuotaAppServerClient)?
     private var notificationTask: Task<Void, Never>?
     private var primingTask: Task<Void, Never>?
@@ -44,6 +49,7 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
     private var transportGeneration: UInt64 = 0
     private var snapshot: ProviderQuotaSnapshot?
     private var status: ProviderQuotaStatus = .disabled
+    private var published = ProviderUsageUpdate.disabled
     /// The latest read on the current transport failed. Upstream app-server processes cache
     /// credentials at start, so an explicit refresh after a failure replaces the transport
     /// instead of asking the same process again. Cleared by teardown and by a successful read.
@@ -55,8 +61,9 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
     /// Transport generation of the most recent read start, so a new transport's priming read
     /// does not repeat a read that an explicit refresh already issued on it.
     private var readStartedGeneration: UInt64?
-    private var continuations: [UUID: AsyncStream<ProviderQuotaStatus>.Continuation] = [:]
-    private var lastReadStartedAt: Date?
+    private var subscribers: [UUID: (demand: ProviderUsageDemand, continuation: AsyncStream<ProviderUsageUpdate>.Continuation)] = [:]
+    private var admission = ProviderUsageAdmission()
+    private var displayLoop = ProviderUsageDisplayLoop()
     #if DEBUG
         private var readCount = 0
         private var clientStartCount = 0
@@ -66,8 +73,10 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
         clientFactory: @escaping @Sendable () -> any CodexQuotaAppServerClient,
         accountIDProvider: @escaping @Sendable () async -> String?,
         requestTimeout: TimeInterval = 20,
+        policy: ProviderUsageRefreshPolicy = .codexAppServer,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
+        self.policy = policy
         self.clientFactory = clientFactory
         self.accountIDProvider = accountIDProvider
         self.requestTimeout = requestTimeout
@@ -84,26 +93,62 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
     ///
     /// The current status is yielded immediately. The transport is only started once the
     /// feature is enabled and at least one observer exists.
-    package func subscribe() -> AsyncStream<ProviderQuotaStatus> {
+    package func subscribe(_ demand: ProviderUsageDemand) -> AsyncStream<ProviderUsageUpdate> {
         let id = UUID()
-        let (stream, continuation) = AsyncStream<ProviderQuotaStatus>.makeStream(
+        let (stream, continuation) = AsyncStream<ProviderUsageUpdate>.makeStream(
             bufferingPolicy: .bufferingNewest(1)
         )
-        continuations[id] = continuation
-        continuation.yield(status)
+        subscribers[id] = (demand, continuation)
+        continuation.yield(published)
         continuation.onTermination = { [weak self] _ in
             Task { await self?.removeSubscriber(id) }
         }
+        // Passive (routing) subscribers observe only; they start no process by themselves.
         startIfPossible()
+        reconcileDisplayLoop()
         return stream
     }
 
     private func removeSubscriber(_ id: UUID) {
-        continuations[id] = nil
+        subscribers[id] = nil
+        reconcileDisplayLoop()
         // No observation means no reason to hold a process open.
-        if continuations.isEmpty {
+        if subscribers.isEmpty {
             teardownTransport()
         }
+    }
+
+    private var hasDisplayDemand: Bool {
+        subscribers.values.contains { $0.demand == .display }
+    }
+
+    private func reconcileDisplayLoop() {
+        if isEnabled, appActive, hasDisplayDemand {
+            displayLoop.start(interval: policy.evaluationInterval) { [weak self] in
+                guard let self else { return false }
+                await evaluateDisplayCadence()
+                return true
+            }
+        } else {
+            displayLoop.stop()
+        }
+    }
+
+    /// Also recovers a surface that has no reading yet (for example after a transport that
+    /// ended mid-read), always under the shared automatic admission.
+    private func evaluateDisplayCadence() async {
+        guard isEnabled, appActive, hasDisplayDemand, inFlightRead == nil else { return }
+        let currentTime = now()
+        guard ProviderUsageDisplayCadence.refreshDue(for: snapshot, policy: policy, now: currentTime) <= currentTime,
+              admission.permits(.display, now: currentTime, policy: policy) else { return }
+        startIfPossible()
+        await performRead(trigger: .display)
+    }
+
+    /// A reading-less `.loading` must not outlive the read that set it.
+    private var settledStatus: ProviderQuotaStatus {
+        if case .loading = status, snapshot == nil { return isEnabled ? .idle : .disabled }
+        return status
     }
 
     // MARK: - Lifecycle triggers
@@ -118,9 +163,30 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
             startIfPossible()
         } else {
             snapshot = nil
-            lastReadStartedAt = nil
             teardownTransport()
+            admission.reset()
             publish(.disabled)
+        }
+        reconcileDisplayLoop()
+    }
+
+    /// Never waits for a read: becoming active schedules the foreground trigger separately.
+    package func setAppActive(_ active: Bool) {
+        guard appActive != active else { return }
+        appActive = active
+        reconcileDisplayLoop()
+        if active { Task { await self.refresh(.foreground) } }
+    }
+
+    package func refresh(_ trigger: ProviderUsageRefreshTrigger) async {
+        switch trigger {
+        case .manual: await refreshNow()
+        case .display: await evaluateDisplayCadence()
+        case .foreground: await refreshOnForeground()
+        case .activity:
+            guard isEnabled, hasDisplayDemand else { return }
+            startIfPossible()
+            await performRead(trigger: .activity)
         }
     }
 
@@ -128,8 +194,8 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
     ///
     /// Requires a live observer: a refresh raced against surface teardown must not construct
     /// or retain a transport that nothing is watching and nothing will later stop.
-    package func refreshNow() async {
-        guard isEnabled, !continuations.isEmpty else { return }
+    private func refreshNow() async {
+        guard isEnabled, !subscribers.isEmpty else { return }
         // A failed read may come from a process whose cached credentials no longer match the
         // managed account (for example, access restored or a fresh sign-in in another
         // process). Only this explicit user action replaces it; automatic and foreground
@@ -139,45 +205,27 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
             teardownTransport()
         }
         // A previously failed notification loop is re-established here rather than by a timer.
-        startIfPossible()
-        await performRead()
+        startIfPossible(allowPassive: true)
+        await performRead(trigger: .manual)
     }
 
-    /// Bounded foreground trigger: spends a read only after a meaningful gap.
-    package func refreshOnForeground() async {
-        guard isEnabled, !continuations.isEmpty else { return }
-        if let lastReadStartedAt,
-           now().timeIntervalSince(lastReadStartedAt) < Self.foregroundRefreshMinimumGap
-        {
-            return
-        }
+    /// Bounded foreground trigger: spends a read only after the automatic gap.
+    private func refreshOnForeground() async {
+        guard isEnabled, hasDisplayDemand, admission.permits(.foreground, now: now(), policy: policy) else { return }
         // An ended notification stream discards its client. Foreground recovery must restore
         // push observation as well as perform one read, otherwise the replacement client
         // becomes read-only until another explicit refresh or surface reactivation.
         startIfPossible()
-        await performRead()
-    }
-
-    /// Display-driven refresh of a reading the caller judged stale. Same gate as foreground:
-    /// a live observer, at least `foregroundRefreshMinimumGap` since the last read, and never
-    /// a second read while one is in flight.
-    package func refreshAutomatically(didStart: (@Sendable () async -> Void)?) async {
-        guard isEnabled, !continuations.isEmpty, inFlightRead == nil else { return }
-        if let lastReadStartedAt,
-           now().timeIntervalSince(lastReadStartedAt) < Self.foregroundRefreshMinimumGap
-        {
-            return
-        }
-        startIfPossible()
-        await performRead(didStart: didStart)
+        await performRead(trigger: .foreground)
     }
 
     /// Activity-triggered advisory demand, not a user click. No timer or automatic retry.
     package func refreshForAdvisory() async {
-        guard !Task.isCancelled, isEnabled, !continuations.isEmpty, inFlightRead == nil else { return }
-        if let lastReadStartedAt, now().timeIntervalSince(lastReadStartedAt) < 600 { return }
-        startIfPossible()
-        await performRead()
+        guard !Task.isCancelled, isEnabled, !subscribers.isEmpty, inFlightRead == nil else { return }
+        if let lastAttempt = admission.lastAttempt, now().timeIntervalSince(lastAttempt) < policy.advisoryMinimumAge { return }
+        guard admission.permits(.display, now: now(), policy: policy) else { return }
+        startIfPossible(allowPassive: true)
+        await performRead(trigger: .display)
     }
 
     /// Account switch or sign-out. The prior account's snapshot is discarded rather than
@@ -191,8 +239,8 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
             signOutAuthGeneration = max(signOutAuthGeneration ?? 0, authGeneration)
         }
         snapshot = nil
-        lastReadStartedAt = nil
         teardownTransport()
+        admission.reset()
         publish(isEnabled ? .idle : .disabled)
     }
 
@@ -216,8 +264,8 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
                 self.snapshot = nil
             }
         }
-        lastReadStartedAt = nil
         teardownTransport()
+        admission.reset()
         if snapshot == nil {
             publish(isEnabled ? .idle : .disabled)
         }
@@ -236,30 +284,34 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
     package func shutdown() {
         isEnabled = false
         snapshot = nil
-        lastReadStartedAt = nil
         teardownTransport()
+        admission.reset()
+        displayLoop.stop()
         publish(.disabled)
     }
 
     // MARK: - Transport
 
-    private func startIfPossible() {
-        guard isEnabled, !continuations.isEmpty else { return }
-        guard notificationTask == nil else { return }
+    /// Starts push observation. Display demand starts it; passive subscribers only through an
+    /// explicit acquisition (`allowPassive`: manual or admitted advisory). The priming read is
+    /// admitted like any automatic read, so repeated surface churn or a replaced transport
+    /// cannot bypass the gap or failure backoff.
+    private func startIfPossible(allowPassive: Bool = false) {
+        guard isEnabled, hasDisplayDemand || (allowPassive && !subscribers.isEmpty), notificationTask == nil else { return }
 
         let client = client ?? clientFactory()
         self.client = client
+        let generation = transportGeneration
 
         // Subscribe before priming so an update arriving between transport start and the
         // first read is not lost.
         notificationTask = Task { [weak self] in
             guard let self else { return }
-            await runNotificationLoop(client: client)
+            await runNotificationLoop(client: client, generation: generation)
         }
-        let generation = transportGeneration
         primingTask = Task { [weak self] in
             guard let self else { return }
-            await performRead(expectedGeneration: generation)
+            await performRead(trigger: .display, expectedGeneration: generation)
             await finishPrimingRead(generation: generation)
         }
     }
@@ -269,12 +321,14 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
         primingTask = nil
     }
 
-    private func runNotificationLoop(client: any CodexQuotaAppServerClient) async {
+    private func runNotificationLoop(client: any CodexQuotaAppServerClient, generation: UInt64) async {
         do {
             try await client.startIfNeeded()
         } catch {
-            handleTransportFailure(error, generation: transportGeneration)
-            await discardNotificationClient(client)
+            // A superseded client's failure must not poison its replacement.
+            guard !Task.isCancelled, transportGeneration == generation else { return }
+            handleTransportFailure(error, generation: generation)
+            await discardNotificationClient(client, generation: generation)
             return
         }
         #if DEBUG
@@ -286,20 +340,28 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
             guard notification.method == CodexProviderQuotaMapper.updatedNotificationMethod else { continue }
             await ingestNotification(notification)
         }
-        await discardNotificationClient(client)
+        await discardNotificationClient(client, generation: generation)
     }
 
     /// Drops an unexpectedly terminated transport rather than retaining a potentially sticky
-    /// failed client. A later explicit/lifecycle trigger creates a fresh isolated client;
-    /// nothing retries autonomously, so this cannot become a polling loop.
-    private func discardNotificationClient(_ client: any CodexQuotaAppServerClient) async {
-        guard !Task.isCancelled else { return }
-        // Retiring this transport invalidates any read still riding on it.
+    /// failed client. A later explicit/lifecycle trigger (or the admitted display cadence)
+    /// creates a fresh isolated client, so this cannot become a polling loop.
+    private func discardNotificationClient(_ client: any CodexQuotaAppServerClient, generation: UInt64) async {
+        // A teardown already retired (and stopped) a superseded transport.
+        guard !Task.isCancelled, transportGeneration == generation else { return }
+        // Retiring this transport invalidates any read still riding on it; that read gives
+        // its admission back and must not leave the surface stuck loading.
         transportGeneration &+= 1
         lastReadFailed = false
         notificationTask = nil
         primingTask?.cancel()
         primingTask = nil
+        if let inFlightRead {
+            inFlightRead.task.cancel()
+            admission.cancel(restoring: inFlightRead.previousAttempt)
+        }
+        inFlightRead = nil
+        publish(settledStatus)
         self.client = nil
         await client.stop()
     }
@@ -309,8 +371,7 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
         let generation = transportGeneration
         let accountID = await accountIDProvider()
         // `accountIDProvider` suspends; a teardown may have landed meanwhile.
-        guard isEnabled, transportGeneration == generation else { return }
-        guard let delta = CodexProviderQuotaMapper.mapUpdatedNotification(
+        guard isEnabled, transportGeneration == generation, let delta = CodexProviderQuotaMapper.mapUpdatedNotification(
             params: notification.params,
             fallbackAccountID: accountID,
             observedAt: now()
@@ -325,8 +386,13 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
         notificationTask = nil
         primingTask?.cancel()
         primingTask = nil
-        inFlightRead?.task.cancel()
+        if let inFlightRead {
+            inFlightRead.task.cancel()
+            // A cancelled read gives its admission back.
+            admission.cancel(restoring: inFlightRead.previousAttempt)
+        }
         inFlightRead = nil
+        publish(settledStatus)
         let client = client
         self.client = nil
         guard let client else { return }
@@ -335,13 +401,13 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
 
     // MARK: - Reads
 
-    /// Issues one account read.
+    /// Issues one account read under the shared admission for `trigger`.
     ///
     /// Every caller requires a live observer. An unobserved read would construct a transport
     /// that no `removeSubscriber` teardown will ever reclaim, so the observer check is the
     /// single admission point rather than a per-caller decision.
-    private func performRead(expectedGeneration: UInt64? = nil, didStart: (@Sendable () async -> Void)? = nil) async {
-        guard !Task.isCancelled, isEnabled, !continuations.isEmpty else { return }
+    private func performRead(trigger: ProviderUsageRefreshTrigger, expectedGeneration: UInt64? = nil) async {
+        guard !Task.isCancelled, isEnabled, !subscribers.isEmpty else { return }
         if let expectedGeneration, expectedGeneration != transportGeneration { return }
         if let inFlightRead {
             // Single-flight: join the in-flight read instead of issuing a duplicate.
@@ -352,11 +418,10 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
         // explicit read on this transport already started (and possibly finished), it is
         // satisfied.
         if let expectedGeneration, readStartedGeneration == expectedGeneration { return }
+        let currentTime = now()
+        guard admission.permits(trigger, now: currentTime, policy: policy) else { return }
 
-        if snapshot == nil {
-            publish(.loading)
-        }
-        lastReadStartedAt = now()
+        let previousAttempt = admission.begin(at: currentTime)
         readStartedGeneration = transportGeneration
 
         let generation = transportGeneration
@@ -380,12 +445,11 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
                 await handleTransportFailure(error, generation: generation)
             }
         }
-        inFlightRead = InFlightRead(id: readID, task: task)
+        inFlightRead = InFlightRead(id: readID, task: task, previousAttempt: previousAttempt)
         #if DEBUG
             readCount += 1
         #endif
-        // Registered as in flight first, so a reentrant caller during this hop joins it.
-        await didStart?()
+        publish(snapshot == nil ? .loading : status)
         await task.value
 
         // Only clear the registration this call created. After a teardown/restart the field
@@ -393,6 +457,7 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
         // single-flight guarantee.
         if inFlightRead?.id == readID {
             inFlightRead = nil
+            publish(settledStatus)
         }
 
         // A teardown that interleaved with this read has already stopped whatever `client`
@@ -409,6 +474,7 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
         let accountID = await accountIDProvider()
         // `accountIDProvider` suspends; re-check the fence before publishing.
         guard isEnabled, transportGeneration == generation else { return }
+        admission.succeed()
         guard let delta = CodexProviderQuotaMapper.mapReadResponse(
             object: response,
             fallbackAccountID: accountID,
@@ -434,6 +500,7 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
     private func handleTransportFailure(_ error: Error, generation: UInt64) {
         guard isEnabled, transportGeneration == generation else { return }
         lastReadFailed = true
+        admission.fail(nil, now: now(), policy: policy)
         // Keep a previously observed snapshot; it becomes stale via its own horizon rather
         // than being replaced by an error state. The failure is still reported alongside it
         // so surfaces can say the last refresh did not complete.
@@ -474,10 +541,12 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
     /// Equality-gated: an unchanged status publishes nothing, so observers never see a
     /// redundant update.
     private func publish(_ newStatus: ProviderQuotaStatus) {
-        guard newStatus != status else { return }
         status = newStatus
-        for continuation in continuations.values {
-            continuation.yield(newStatus)
+        let next = ProviderUsageUpdate(status: newStatus, isReading: inFlightRead != nil)
+        guard next != published else { return }
+        published = next
+        for subscriber in subscribers.values {
+            subscriber.continuation.yield(next)
         }
     }
 
@@ -490,12 +559,20 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
             readCount
         }
 
+        func test_clientStartCount() -> Int {
+            clientStartCount
+        }
+
         func test_hasTransport() -> Bool {
             client != nil
         }
 
         func test_subscriberCount() -> Int {
-            continuations.count
+            subscribers.count
+        }
+
+        func test_admission() -> ProviderUsageAdmission {
+            admission
         }
 
         func test_transportGeneration() -> UInt64 {

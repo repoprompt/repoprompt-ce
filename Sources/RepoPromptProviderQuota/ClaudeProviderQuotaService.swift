@@ -3,7 +3,11 @@ import Foundation
 /// Passive, observe-only SDK telemetry. Starts no process, request, polling or conversation.
 /// SDK events have no account ID, so only the latest reporting run may contribute; never
 /// aggregate unrelated sessions/accounts. Disabling invalidates every in-flight producer.
-package actor ClaudeRunRateLimitTelemetryService: ProviderQuotaObserving {
+///
+/// Not a quota source: it has no read API. Its two outputs are the display-only overlay
+/// stream (`subscribe`) and `runCompletions`, which tells the Claude usage service that
+/// usage probably moved so it can spend an activity-admitted CLI read.
+package actor ClaudeRunRateLimitTelemetryService {
     package init() {}
 
     private var enabled = false
@@ -14,12 +18,17 @@ package actor ClaudeRunRateLimitTelemetryService: ProviderQuotaObserving {
     private var snapshot: ProviderQuotaSnapshot?
     private var status: ProviderQuotaStatus = .disabled
     private var subscribers: [UUID: AsyncStream<ProviderQuotaStatus>.Continuation] = [:]
+    private var completionSubscribers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    /// Every observed run that has not ended. Only `producerLease` may contribute overlay
+    /// telemetry, but any of these reports its completion (overlapping runs in other tabs).
+    private var activeLeases: Set<UUID> = []
 
     package func setEnabled(_ enabled: Bool) {
         guard self.enabled != enabled else { return }
         self.enabled = enabled
         producerLease = nil
         producerProfileID = nil
+        activeLeases = []
         snapshot = nil
         publish(enabled ? .idle : .disabled)
     }
@@ -32,6 +41,7 @@ package actor ClaudeRunRateLimitTelemetryService: ProviderQuotaObserving {
         guard enabled else { return nil }
         let lease = UUID()
         producerLease = lease
+        activeLeases.insert(lease)
         producerProfileID = credentialProfileID
         snapshot = nil
         publish(.idle)
@@ -63,12 +73,34 @@ package actor ClaudeRunRateLimitTelemetryService: ProviderQuotaObserving {
         subscribers[id] = nil
     }
 
-    /// A headless SDK has no independent quota-read API. Refresh must not spend a turn.
-    package func refreshNow() {}
-    package func refreshOnForeground() {}
+    /// Ends the observed run that owns `lease` and reports its completion once. Later events
+    /// from that run are ignored; the published overlay stays (it is still the newest evidence).
+    package func endObservation(lease: UUID) {
+        guard enabled, activeLeases.remove(lease) != nil else { return }
+        if producerLease == lease { producerLease = nil }
+        for continuation in completionSubscribers.values {
+            continuation.yield(())
+        }
+    }
+
+    /// One element per finished first-party Claude run that was being observed.
+    package func runCompletions() -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        completionSubscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeCompletionSubscriber(id) }
+        }
+        return stream
+    }
+
+    private func removeCompletionSubscriber(_ id: UUID) {
+        completionSubscribers[id] = nil
+    }
 
     package func invalidate() {
         producerLease = nil
+        activeLeases = []
         producerProfileID = nil
         snapshot = nil
         publish(enabled ? .idle : .disabled)
