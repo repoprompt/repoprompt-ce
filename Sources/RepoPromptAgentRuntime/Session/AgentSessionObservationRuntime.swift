@@ -314,12 +314,12 @@ package final class AgentSessionObservationRuntime {
 
     private func derivedTranscriptProjectionLooksStale(for session: AgentTabSession) -> Bool {
         guard !session.transcript.turns.isEmpty else { return false }
-        let expectedCounts: AgentTranscriptProjectionCounts
-        if session.uiState.validatedReplyPresentationProjectionCountsRevision == session.remoteTranscriptMutationRevision {
-            expectedCounts = session.transcriptProjectionCounts
-        } else {
-            expectedCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: session.transcript, replyPresentation: true)
-            if session.transcriptProjectionCounts != expectedCounts { return true }
+        // Only an independent check against the transcript can validate the counts.
+        // A truncated projection and the counts derived from it can agree with one another.
+        let counts = session.transcriptProjectionCounts
+        if session.uiState.validatedReplyPresentationProjectionCountsRevision != session.remoteTranscriptMutationRevision {
+            let expected = AgentTranscriptProjectionBuilder.projectionCounts(for: session.transcript, replyPresentation: true)
+            guard counts == expected else { return true }
             session.uiState.validatedReplyPresentationProjectionCountsRevision = session.remoteTranscriptMutationRevision
         }
         let presentedWorkingCount = AgentTranscriptProjectionBuilder.presentedItemCount(
@@ -330,7 +330,7 @@ package final class AgentSessionObservationRuntime {
         ) + AgentTranscriptProjectionBuilder.presentedItemCount(
             for: session.transcriptProjection.workingBlocks
         )
-        return max(presentedVisibleCount, presentedWorkingCount) < expectedCounts.defaultPresentedRowCount
+        return max(presentedVisibleCount, presentedWorkingCount) < counts.defaultPresentedRowCount
     }
 
     private func scheduleOversightPresentation(for session: AgentTabSession) {

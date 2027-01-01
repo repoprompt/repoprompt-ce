@@ -23,7 +23,10 @@ package struct AgentTabSessionUIState {
     package var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty
     package var transcriptProjectionProtection: AgentTranscriptProjectionProtection = .none
     package var transcriptCanonicalVisibleRowCount: Int = 0
-    package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero
+    package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero {
+        didSet { validatedReplyPresentationProjectionCountsRevision = nil }
+    }
+
     package var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot = .init()
     package var transcriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot = .empty
     package var rawToolResultPayloadRenderRevisionByItemID: [UUID: Int] = [:]
@@ -166,10 +169,7 @@ package extension AgentTabSession {
 
     var transcriptProjectionCounts: AgentTranscriptProjectionCounts {
         get { uiState.transcriptProjectionCounts }
-        set {
-            uiState.transcriptProjectionCounts = newValue
-            uiState.validatedReplyPresentationProjectionCountsRevision = nil
-        }
+        set { uiState.transcriptProjectionCounts = newValue }
     }
 
     var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot {

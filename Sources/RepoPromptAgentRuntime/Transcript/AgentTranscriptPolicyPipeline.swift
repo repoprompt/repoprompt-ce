@@ -23,13 +23,8 @@ package enum AgentTranscriptPolicyPipeline {
         }
     }
 
-    private enum MaterializationPurpose {
-        case runtimePresentation
-        case persistentStorage
-    }
-
     package static func runtimeTranscript(_ transcript: AgentTranscript) -> Result {
-        materialize(transcript, purpose: .runtimePresentation)
+        materializeRuntimeTranscript(transcript)
     }
 
     package static func persistedTranscript(
@@ -44,9 +39,14 @@ package enum AgentTranscriptPolicyPipeline {
     }
 
     package static func persistedNormalizedTranscript(_ transcript: AgentTranscript) -> Result {
-        materialize(
-            AgentTranscriptHistoricalTruncationPolicy.truncatedTranscript(transcript),
-            purpose: .persistentStorage
+        let metrics = persistenceMetrics(for: transcript)
+        let projection = AgentTranscriptProjectionBuilder.build(from: metrics.transcript)
+        return Result(
+            transcript: metrics.transcript,
+            projection: projection,
+            visibleToolResultRowIDs: AgentTranscriptProjectionBuilder.visibleToolResultRowIDs(in: projection),
+            sanitizedActivityCount: metrics.sanitizedActivityCount,
+            retainedFullDetailBytes: AgentTranscriptCompactor.retainedFullDetailBytes(for: metrics.transcript)
         )
     }
 
@@ -60,9 +60,17 @@ package enum AgentTranscriptPolicyPipeline {
             transcript,
             protection: protection
         )
+        return persistenceMetrics(for: normalized).transcript
+    }
+
+    private static func persistenceMetrics(for normalized: AgentTranscript) -> AgentSanitizedTranscriptMetrics {
         let truncated = AgentTranscriptHistoricalTruncationPolicy.truncatedTranscript(normalized)
-        let sanitized = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistenceWithMetrics(truncated).transcript
-        return AgentTranscriptProjectionBuilder.refreshCompletedFullTurnGroupedHistoryCaches(in: sanitized)
+        let metrics = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistenceWithMetrics(truncated)
+        return .init(
+            transcript: AgentTranscriptProjectionBuilder.refreshCompletedFullTurnGroupedHistoryCaches(in: metrics.transcript),
+            sanitizedActivityCount: metrics.sanitizedActivityCount,
+            reusedTurnCount: metrics.reusedTurnCount
+        )
     }
 
     package static func handoffTranscript(
@@ -77,19 +85,7 @@ package enum AgentTranscriptPolicyPipeline {
             nextSequenceIndex: transcript.nextSequenceIndex,
             compactionFrontier: nil
         )
-        return materialize(exportTranscript, purpose: .runtimePresentation)
-    }
-
-    private static func materialize(
-        _ transcript: AgentTranscript,
-        purpose: MaterializationPurpose
-    ) -> Result {
-        switch purpose {
-        case .runtimePresentation:
-            materializeRuntimeTranscript(transcript)
-        case .persistentStorage:
-            materializePersistentStorageTranscript(transcript)
-        }
+        return materializeRuntimeTranscript(exportTranscript)
     }
 
     private static func materializeRuntimeTranscript(_ transcript: AgentTranscript) -> Result {
@@ -135,25 +131,6 @@ package enum AgentTranscriptPolicyPipeline {
                 finalProjection = AgentTranscriptProjectionBuilder.build(from: finalMetrics.transcript)
             }
         }
-
-        return Result(
-            transcript: finalMetrics.transcript,
-            projection: finalProjection,
-            visibleToolResultRowIDs: visibleToolResultRowIDs,
-            sanitizedActivityCount: finalMetrics.sanitizedActivityCount,
-            retainedFullDetailBytes: AgentTranscriptCompactor.retainedFullDetailBytes(for: finalMetrics.transcript)
-        )
-    }
-
-    private static func materializePersistentStorageTranscript(_ transcript: AgentTranscript) -> Result {
-        var finalMetrics = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistenceWithMetrics(transcript)
-        finalMetrics = .init(
-            transcript: AgentTranscriptProjectionBuilder.refreshCompletedFullTurnGroupedHistoryCaches(in: finalMetrics.transcript),
-            sanitizedActivityCount: finalMetrics.sanitizedActivityCount,
-            reusedTurnCount: finalMetrics.reusedTurnCount
-        )
-        let finalProjection = AgentTranscriptProjectionBuilder.build(from: finalMetrics.transcript)
-        let visibleToolResultRowIDs = AgentTranscriptProjectionBuilder.visibleToolResultRowIDs(in: finalProjection)
 
         return Result(
             transcript: finalMetrics.transcript,

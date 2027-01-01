@@ -178,8 +178,9 @@ struct AgentTranscriptDisclosure: DynamicProperty {
 @Observable
 final class AgentTranscriptUIStore {
     private struct CachedRenderEntries {
+        let scope: AgentSessionPresentationScope?
         let entries: AgentTranscriptRenderEntries
-        var accessSequence: UInt64
+        let accessSequence: UInt64
     }
 
     private static let maxCachedRenderEntriesTabs = 16
@@ -239,36 +240,31 @@ final class AgentTranscriptUIStore {
         let sameTabScope = self.snapshot.currentTabID == snapshot.currentTabID
             && self.snapshot.presentation.tabID == snapshot.presentation.tabID
             && self.snapshot.paneTarget == snapshot.paneTarget
+        if self.snapshot.paneTarget.owner != snapshot.paneTarget.owner {
+            cachedRenderEntriesByTabID.removeAll(keepingCapacity: true)
+        }
         let cacheTabID = snapshot.presentation.tabID ?? snapshot.currentTabID
+        let scope = snapshot.paneTarget.scope
         if snapshot.renderEntries == nil {
-            if sameTabScope,
-               let existing = self.snapshot.renderEntries,
-               existing.matches(blocks: blocks, recentAssistantItemIDs: recentAssistantIDs)
-            {
-                snapshot.renderEntries = existing
-            } else if let cacheTabID,
-                      var cached = cachedRenderEntriesByTabID[cacheTabID],
-                      cached.entries.matches(blocks: blocks, recentAssistantItemIDs: recentAssistantIDs)
-            {
-                renderEntriesCacheClock &+= 1
-                cached.accessSequence = renderEntriesCacheClock
-                cachedRenderEntriesByTabID[cacheTabID] = cached
-                snapshot.renderEntries = cached.entries
+            let previous: AgentTranscriptRenderEntries? = if sameTabScope, !self.snapshot.presentation.visibleBlocks.isEmpty {
+                self.snapshot.renderEntries
+            } else if let cacheTabID, let cached = cachedRenderEntriesByTabID[cacheTabID], cached.scope == scope {
+                // Returning to a tab may change its activation generation. Never cross a rebind.
+                cached.entries
             } else {
-                let reusable = sameTabScope
-                    ? self.snapshot.renderEntries
-                    : cacheTabID.flatMap { cachedRenderEntriesByTabID[$0]?.entries }
-                snapshot.renderEntries = .init(
-                    blocks: blocks,
-                    recentAssistantItemIDs: recentAssistantIDs,
-                    reusing: reusable
-                )
+                nil
+            }
+            if let previous, previous.matches(blocks: blocks, recentAssistantItemIDs: recentAssistantIDs) {
+                snapshot.renderEntries = previous
+            } else {
+                snapshot.renderEntries = .init(blocks: blocks, recentAssistantItemIDs: recentAssistantIDs, reusing: previous)
             }
         }
         if let cacheTabID {
             if snapshot.panePresentation == .transcript, !blocks.isEmpty, let entries = snapshot.renderEntries {
                 renderEntriesCacheClock &+= 1
                 cachedRenderEntriesByTabID[cacheTabID] = CachedRenderEntries(
+                    scope: scope,
                     entries: entries,
                     accessSequence: renderEntriesCacheClock
                 )

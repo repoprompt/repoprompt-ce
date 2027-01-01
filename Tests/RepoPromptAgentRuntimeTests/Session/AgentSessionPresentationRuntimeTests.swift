@@ -806,56 +806,61 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         let reader = scope.presentation.observeTranscriptChanges(for: session) {}
         defer { reader.cancel() }
 
+        func catchUp() -> Bool {
+            scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                for: session, reason: .liveMutation, validateProjectionIntegrity: true
+            )
+        }
+
         session.appendItem(.user("First prompt", sequenceIndex: 0))
         session.appendItem(.assistant("First answer", sequenceIndex: 1))
-        if let task = session.derivedTranscriptRefreshTask {
-            await task.value
-        }
+        await session.derivedTranscriptRefreshTask?.value
+        XCTAssertFalse(catchUp())
+        let firstRevision = session.remoteTranscriptMutationRevision
+        XCTAssertEqual(session.uiState.validatedReplyPresentationProjectionCountsRevision, firstRevision)
+        XCTAssertFalse(catchUp())
 
-        XCTAssertEqual(
-            session.uiState.validatedReplyPresentationProjectionCountsRevision,
-            session.remoteTranscriptMutationRevision
-        )
-        XCTAssertFalse(
-            scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
-                for: session,
-                reason: .liveMutation,
-                validateProjectionIntegrity: true
-            )
-        )
-
-        // Direct count tampering must clear the cached revision and trigger catch-up.
-        session.transcriptProjectionCounts = .zero
+        session.uiState.transcriptProjectionCounts = .zero
         XCTAssertNil(session.uiState.validatedReplyPresentationProjectionCountsRevision)
-        XCTAssertTrue(
-            scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
-                for: session,
-                reason: .liveMutation,
-                validateProjectionIntegrity: true
-            )
-        )
-        if let task = session.derivedTranscriptRefreshTask {
-            await task.value
-        }
-        XCTAssertEqual(
-            session.uiState.validatedReplyPresentationProjectionCountsRevision,
-            session.remoteTranscriptMutationRevision
-        )
+        XCTAssertTrue(catchUp())
+        await session.derivedTranscriptRefreshTask?.value
+        XCTAssertFalse(catchUp())
+        XCTAssertNotEqual(session.transcriptProjectionCounts, .zero)
 
-        // Truncated working blocks must still be caught even when counts are validated.
+        // Working and visible projections still need checking on a cache hit.
         session.workingTranscriptProjection = .empty
         session.transcriptProjection = .empty
-        XCTAssertTrue(
-            scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
-                for: session,
-                reason: .liveMutation,
-                validateProjectionIntegrity: true
-            )
-        )
-        if let task = session.derivedTranscriptRefreshTask {
-            await task.value
-        }
+        XCTAssertTrue(catchUp())
+        await session.derivedTranscriptRefreshTask?.value
         XCTAssertFalse(session.workingTranscriptProjection.workingBlocks.isEmpty)
+
+        let previous = session.remoteTranscriptMutationRevision
+        session.appendItem(.user("Next prompt", sequenceIndex: 2))
+        await session.derivedTranscriptRefreshTask?.value
+        XCTAssertNotEqual(session.remoteTranscriptMutationRevision, previous)
+        XCTAssertFalse(catchUp())
+        XCTAssertEqual(session.uiState.validatedReplyPresentationProjectionCountsRevision, session.remoteTranscriptMutationRevision)
+    }
+
+    func testApplyingEmptyProjectionAndMatchingCountsStillRepairsNonemptyTranscript() {
+        let (scope, session) = makeLoadedWriter()
+        session.appendItem(.user("Keep this question", sequenceIndex: 0))
+        scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+        XCTAssertFalse(session.transcript.turns.isEmpty)
+        let expected = session.workingTranscriptProjection.workingRows.map(\.id)
+        XCTAssertFalse(expected.isEmpty)
+
+        session.workingTranscriptProjection = .empty
+        session.transcriptProjection = .empty
+        session.transcriptProjectionCounts = .zero
+        let incomplete = AgentSessionTranscriptRefreshRuntime.builtTranscriptPresentationSnapshot(for: session)
+        XCTAssertTrue(AgentSessionTranscriptRuntime.apply(incomplete, to: session))
+        XCTAssertTrue(session.transcriptProjection.workingBlocks.isEmpty)
+        XCTAssertTrue(scope.observation.catchUpDerivedTranscriptIfNeeded(
+            for: session, reason: .liveMutation, validateProjectionIntegrity: true
+        ))
+        XCTAssertEqual(session.workingTranscriptProjection.workingRows.map(\.id), expected)
+        XCTAssertNotEqual(session.transcriptProjectionCounts, .zero)
     }
 
     func testPersistedTranscriptOnlyMatchesFullPersistedPipeline() {
