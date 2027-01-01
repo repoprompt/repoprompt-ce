@@ -1407,10 +1407,10 @@ final class ClaudeUsageSetupTests: XCTestCase {
             accountIDProvider: { nil },
             managedAuthTransitions: { AsyncStream { $0.finish() } },
             settingsStore: settings,
-            claudeSourceFactory: { readConsent, setupConsent in
+            claudeSourceFactory: { readConsent, advisoryConsent in
                 let value = ClaudeCLIUsageSource(root: root.appendingPathComponent("usage"), collect: { _, _ in
                     try XCTUnwrap(ClaudeCLIUsageRecord.extract(Data(#"{"rate_limits":{"five_hour":{"used_percentage":4}}}"#.utf8)))
-                }, consentProvider: readConsent, setupConsentProvider: setupConsent, setupCommandProvider: { "/usr/bin/false" })
+                }, consentProvider: readConsent, advisoryConsentProvider: advisoryConsent, setupCommandProvider: { "/usr/bin/false" })
                 source = value
                 return value
             }
@@ -1428,7 +1428,7 @@ final class ClaudeUsageSetupTests: XCTestCase {
 
         // Turning on Overview's single switch authorizes both setup helper and collection.
         settings.setUsageLimitsDisplayEnabled(true)
-        runtime.applyUsageDisplayEnabled(true)
+        runtime.applyAcquisitionConsent()
         var launched: URL?
         await action.open(prepare: { try await runtime.prepareClaudeUsageSetup() }, launch: { launched = $0 })
         XCTAssertNil(action.error)
@@ -1441,12 +1441,102 @@ final class ClaudeUsageSetupTests: XCTestCase {
         let reading = try await connectedSource.read(.init(userInitiated: true))
         XCTAssertFalse(reading.buckets.isEmpty)
 
+        let profile = ClaudeUsageCredentialProfile.current().id
+        settings.setClaudeBalancingRefreshGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date()))
+        XCTAssertFalse(settings.claudeAdvisoryReadAllowed(profileID: profile))
+        settings.setUsageBalancingEnabled(true)
+        XCTAssertTrue(settings.claudeAdvisoryReadAllowed(profileID: profile))
+        XCTAssertFalse(settings.claudeAdvisoryReadAllowed(profileID: "/unrelated"))
+        settings.setClaudeBalancingRefreshGrant(nil)
+        do {
+            _ = try await connectedSource.read(.init(userInitiated: false, isAdvisory: true))
+            XCTFail("The display switch alone authorized an advisory read")
+        } catch { XCTAssertEqual(error as? ProviderQuotaReadError, .needsConsent) }
+
         // Turning Overview's switch back off immediately blocks setup and clears stale command.
         settings.setUsageLimitsDisplayEnabled(false)
-        runtime.applyUsageDisplayEnabled(false)
+        runtime.applyAcquisitionConsent()
         await action.open(prepare: { try await runtime.prepareClaudeUsageSetup() }, launch: { _ in XCTFail("Disabled usage opened Terminal") })
         XCTAssertNotNil(action.error)
         XCTAssertNil(action.manualCommand, "Do not retain a runnable command after turning off usage")
+    }
+
+    func testDisablingUsageForgetsCachedClaudeStatisticsBeforeReenable() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "ClaudeCacheRevocation.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json")))
+        let existing = try XCTUnwrap(ClaudeCLIUsageRecord.extract(Data(#"{"rate_limits":{"five_hour":{"used_percentage":14}}}"#.utf8)))
+        let replacement = try XCTUnwrap(ClaudeCLIUsageRecord.extract(Data(#"{"rate_limits":{"five_hour":{"used_percentage":84}}}"#.utf8)))
+        let profile = ClaudeUsageCredentialProfile.current()
+        let cache = ClaudeCLIUsageCache(root: root)
+        try cache.save(existing, profileID: profile.id)
+        settings.setUsageLimitsDisplayEnabled(true)
+        var source: ClaudeCLIUsageSource?
+        let runtime = ProviderQuotaRuntime(
+            accountIDProvider: { nil },
+            managedAuthTransitions: { AsyncStream { $0.finish() } },
+            settingsStore: settings,
+            claudeSourceFactory: { readConsent, advisoryConsent in
+                let value = ClaudeCLIUsageSource(root: root, collect: { _, _ in replacement }, consentProvider: readConsent, advisoryConsentProvider: advisoryConsent)
+                source = value
+                return value
+            }
+        )
+        let connected = try XCTUnwrap(source)
+        let before = await connected.cachedSnapshot()
+        XCTAssertEqual(before, existing.snapshot(profileID: profile.id))
+        settings.setUsageLimitsDisplayEnabled(false)
+        runtime.applyAcquisitionConsent()
+        try await AsyncTestWait.waitUntil("Claude cache removed after disabling usage") {
+            !FileManager.default.fileExists(atPath: root.appendingPathComponent("cache.json").path)
+        }
+        settings.setUsageLimitsDisplayEnabled(true)
+        runtime.applyAcquisitionConsent()
+        let after = await connected.cachedSnapshot()
+        XCTAssertNil(after)
+        let refreshed = try await connected.read(.init(userInitiated: true))
+        XCTAssertEqual(refreshed, replacement.snapshot(profileID: profile.id))
+        withExtendedLifetime(runtime) {}
+    }
+
+    func testAdvisoryRevalidatesGrantAfterCollectionBeforeCaching() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = ClaudeUsageCredentialProfile.current()
+        let consent = OneUseConsent(profileID: profile.id)
+        let source = ClaudeCLIUsageSource(root: root, collect: { _, _ in
+            try XCTUnwrap(ClaudeCLIUsageRecord.extract(Data(#"{"rate_limits":{"five_hour":{"used_percentage":7}}}"#.utf8)))
+        }, consentProvider: { profile.id }, advisoryConsentProvider: { await consent.next() })
+        do {
+            _ = try await source.read(.init(userInitiated: false, isAdvisory: true))
+            XCTFail("A withdrawn advisory grant was replaced by display consent")
+        } catch { XCTAssertEqual(error as? ProviderQuotaReadError, .needsConsent) }
+        let cached = await source.cachedSnapshot()
+        XCTAssertNil(cached)
+        let display = try await source.read(.init(userInitiated: false))
+        XCTAssertFalse(display.buckets.isEmpty)
+    }
+
+    func testCancellationDuringFinalConsentCheckCannotRepopulateCache() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = ClaudeUsageCredentialProfile.current()
+        let consent = OneUseConsent(profileID: profile.id)
+        let source = ClaudeCLIUsageSource(root: root, collect: { _, _ in
+            try XCTUnwrap(ClaudeCLIUsageRecord.extract(Data(#"{"rate_limits":{"five_hour":{"used_percentage":7}}}"#.utf8)))
+        }, consentProvider: {
+            if await consent.next() == nil { withUnsafeCurrentTask { $0?.cancel() } }
+            return profile.id
+        })
+        let read = Task { try await source.read(.init(userInitiated: false)) }
+        do {
+            _ = try await read.value
+            XCTFail("A cancelled read survived final validation")
+        } catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("cache.json").path))
     }
 
     func testTerminalFailureRetainsCopyableQuotedManualCommandAndSuccessClearsError() async throws {
@@ -1471,7 +1561,7 @@ final class ClaudeUsageSetupTests: XCTestCase {
 
     func testMissingCLIProvidesPreparationFailureWithoutLaunching() async {
         let profile = ClaudeUsageCredentialProfile.current()
-        let source = ClaudeCLIUsageSource(consentProvider: { nil }, setupConsentProvider: { profile.id }, setupCommandProvider: { "not-an-executable" })
+        let source = ClaudeCLIUsageSource(consentProvider: { profile.id }, setupCommandProvider: { "not-an-executable" })
         do {
             _ = try await source.prepareSetup()
             XCTFail("Missing CLI accepted")
@@ -1482,15 +1572,15 @@ final class ClaudeUsageSetupTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let profile = ClaudeUsageCredentialProfile.current()
-        let consent = OneUseSetupConsent(profileID: profile.id)
-        let source = ClaudeCLIUsageSource(root: root, consentProvider: { nil }, setupConsentProvider: { await consent.next() }, setupCommandProvider: { "/usr/bin/false" })
+        let consent = OneUseConsent(profileID: profile.id)
+        let source = ClaudeCLIUsageSource(root: root, consentProvider: { await consent.next() }, setupCommandProvider: { "/usr/bin/false" })
         let action = ClaudeUsageSetupAction()
         await action.open(prepare: { try await source.prepareSetup() }, launch: { _ in XCTFail("Revoked consent launched setup") })
         XCTAssertEqual(action.error, ProviderQuotaReadError.needsConsent.message)
         XCTAssertNil(action.manualCommand)
     }
 
-    private actor OneUseSetupConsent {
+    private actor OneUseConsent {
         let profileID: String
         var calls = 0
         init(profileID: String) {

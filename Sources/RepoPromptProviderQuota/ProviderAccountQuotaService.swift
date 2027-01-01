@@ -19,7 +19,7 @@ package enum ProviderQuotaReadError: Error, Equatable {
         switch self {
         case .signInRequired: "Sign in to the provider, then refresh usage."
         case .insufficientScope: "This sign-in cannot read usage limits. Sign in through the provider CLI."
-        case .needsConsent: "Connect account usage to allow read-only access."
+        case .needsConsent: "Check your usage settings in Agent Mode → Overview."
         case .rateLimited: "Usage requests are temporarily rate limited. Try again later."
         case .invalidResponse: "The provider did not report readable usage limits."
         case .accountInvalidated: "Usage is not available for the current account. Refresh to try again."

@@ -61,6 +61,52 @@ final class ProviderAccountQuotaServiceTests: XCTestCase {
 
     // MARK: - Demand
 
+    func testUnifiedSwitchStopsAllReadsAndRestartsVisibleDemand() async throws {
+        let counter = try ReadCounter(value: Self.antigravityWeeklyOnlyReading())
+        let service = ProviderAccountQuotaService(policy: .antigravityCLI, now: { [instant] in instant }) { _ in await counter.read() }
+        let stream = await service.subscribe(.display)
+        await service.refresh(.manual)
+        await service.refresh(.display)
+        await service.refreshForAdvisory { XCTFail("Disabled service requested a budget")
+            return true
+        }
+        let disabled = await counter.count
+        XCTAssertEqual(disabled, 0)
+        await service.setEnabled(true)
+        let first = await waitUntil { await counter.count == 1 }
+        XCTAssertTrue(first)
+        await service.setEnabled(false)
+        let stopped = await service.test_isDisplayLoopRunning()
+        XCTAssertFalse(stopped)
+        let snapshot = await service.latestSnapshot()
+        XCTAssertNil(snapshot)
+        await service.setEnabled(true)
+        let restarted = await waitUntil { await counter.count == 2 }
+        XCTAssertTrue(restarted)
+        await service.shutdown()
+        withExtendedLifetime(stream) {}
+    }
+
+    func testPassiveClaudeReadsRequireBudgetAndNeverStartDisplayRefresh() async throws {
+        let counter = try ReadCounter(value: reading())
+        let service = ProviderAccountQuotaService(policy: .claudeCLI, now: { [instant] in instant }) { context in
+            XCTAssertTrue(context.isAdvisory)
+            return await counter.read()
+        }
+        await service.setEnabled(true)
+        let stream = await service.subscribe(.passive)
+        await service.refresh(.activity)
+        await service.refresh(.display)
+        await service.refreshForAdvisory { false }
+        let declined = await counter.count
+        XCTAssertEqual(declined, 0)
+        await service.refreshForAdvisory { true }
+        let admitted = await counter.count
+        XCTAssertEqual(admitted, 1)
+        await service.shutdown()
+        withExtendedLifetime(stream) {}
+    }
+
     func testPassiveDemandNeverStartsAutomaticReads() async throws {
         let counter = try ReadCounter(value: reading())
         let service = ProviderAccountQuotaService(policy: fastClaudePolicy, now: { [instant] in instant }) { _ in await counter.read() }

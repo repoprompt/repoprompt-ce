@@ -202,6 +202,11 @@ struct ProviderUsageQuotaSection: View {
                 }
                 footer(configuration: configuration)
             }
+            if style == .settings, let diagnostics = configuration.diagnosticsToggle {
+                Toggle(diagnostics.title, isOn: diagnostics.isOn)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+            }
         }
         .onAppear {
             if provider == .claude {
@@ -230,7 +235,7 @@ struct ProviderUsageQuotaSection: View {
                     }
                     Text("Approve the helper folder or sign in yourself. Do not send a model message. Quit Claude with /exit or Ctrl-C twice, then click Check usage after setup here.")
                 } else {
-                    Text("Check that Claude Code is installed and available on PATH (or in ~/.local/bin). If consent or the profile changed, reconnect Claude usage in Settings, then try setup again.")
+                    Text("Check that Claude Code is installed and available on PATH (or in ~/.local/bin). Check that usage limits are on in Agent Mode → Overview, then try setup again.")
                 }
                 Button("Done") { setup.error = nil }
             }
@@ -289,7 +294,7 @@ struct ProviderUsageQuotaSection: View {
                 sourceSentence: "Reads your Claude plan limits through Claude Code’s /usage command.",
                 detailLines: lines,
                 diagnosticsToggle: ProviderUsageDiagnosticsToggle(
-                    title: "Record rate-limit events from Claude runs (diagnostics)",
+                    title: "Record Claude rate-limit events even when usage limits are off (diagnostics)",
                     isOn: Binding(
                         get: { settingsStore.claudeUsageQuotaEnabled() },
                         set: { enabled in
@@ -404,10 +409,6 @@ struct ProviderUsageQuotaSection: View {
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(configuration.detailLines, id: \.self) { line in
                 Text(line).fixedSize(horizontal: false, vertical: true)
-            }
-            if let diagnosticsToggle = configuration.diagnosticsToggle {
-                Toggle(diagnosticsToggle.title, isOn: diagnosticsToggle.isOn)
-                    .toggleStyle(.checkbox)
             }
             if configuration.prepareSetup != nil {
                 Button("Open Claude setup…") { showsSetup = true }

@@ -107,7 +107,7 @@ final class ProviderUsageRoutingObservation {
         let currentProfile = profileProvider()
         let claudeAllowed = requested && usageEnabled
         let grant = settings.scalarPreferences.agentMode?.claudeBalancingRefreshGrant
-        let claudePermitted = claudeAllowed && grant?.applies(toProfileID: currentProfile) == true
+        let claudePermitted = settings.claudeAdvisoryReadAllowed(profileID: currentProfile)
         let agyAllowed = requested && antigravity != nil && usageEnabled && sharesAntigravityRuntime()
         let agyPermitted = agyAllowed && settings.antigravityBalancingRefreshEnabled()
         if active != requested

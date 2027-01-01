@@ -68,8 +68,8 @@ final class ProviderQuotaRuntime {
         claudeSourceFactory: (
             @escaping @Sendable () async -> String?,
             @escaping @Sendable () async -> String?
-        ) -> ClaudeCLIUsageSource = { readConsent, setupConsent in
-            ClaudeCLIUsageSource(consentProvider: readConsent, setupConsentProvider: setupConsent)
+        ) -> ClaudeCLIUsageSource = { readConsent, advisoryConsent in
+            ClaudeCLIUsageSource(consentProvider: readConsent, advisoryConsentProvider: advisoryConsent)
         }
     ) {
         self.settingsStore = settingsStore
@@ -81,7 +81,8 @@ final class ProviderQuotaRuntime {
         let source = claudeSourceFactory({
             await settingsStore.usageLimitsDisplayEnabled() ? ClaudeUsageCredentialProfile.current().id : nil
         }, {
-            await settingsStore.usageLimitsDisplayEnabled() ? ClaudeUsageCredentialProfile.current().id : nil
+            let profile = ClaudeUsageCredentialProfile.current().id
+            return await settingsStore.claudeAdvisoryReadAllowed(profileID: profile) ? profile : nil
         })
         claudeSource = source
         let claude = ProviderAccountQuotaService(
@@ -238,26 +239,19 @@ final class ProviderQuotaRuntime {
         claudeUI.setEnabled(usageEnabled)
         antigravityUI.setEnabled(usageEnabled)
         guard consent != appliedConsent else { return }
+        let revoked = appliedConsent?.usageEnabled == true && !usageEnabled
+        if revoked { claudeConnectionGeneration &+= 1 }
         appliedConsent = consent
         let previous = consentTask
-        consentTask = Task.detached(priority: .utility) { [codex, claude, antigravity, claudeTelemetry] in
+        consentTask = Task.detached(priority: .utility) { [codex, claude, antigravity, claudeTelemetry, claudeSource] in
             await previous?.value
             await codex.setEnabled(consent.usageEnabled)
             await claude.setEnabled(consent.usageEnabled)
+            // Fence in-flight reads first. A rapid re-enable must wait for the old cache to go.
+            if revoked { await claudeSource.clearCache() }
             await antigravity.setEnabled(consent.usageEnabled)
             await claudeTelemetry.setEnabled(consent.claudeTelemetry)
         }
-    }
-
-    func applyUsageDisplayEnabled(_ enabled: Bool) {
-        if !enabled {
-            claudeConnectionGeneration &+= 1
-        }
-        applyAcquisitionConsent()
-    }
-
-    func applyCodexUsageEnabled(_: Bool) {
-        applyAcquisitionConsent()
     }
 
     /// Activity changes apply in order (a quick resign/activate pair must not land reversed).

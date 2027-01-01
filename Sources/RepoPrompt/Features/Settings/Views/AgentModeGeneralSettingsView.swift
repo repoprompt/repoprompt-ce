@@ -254,7 +254,7 @@ struct AgentModeGeneralSettingsView: View {
                 Toggle("Show usage limits when available", isOn: usageLimitsDisplayBinding)
                     .toggleStyle(.switch)
 
-                Text("Shows Codex, Claude, and Google Antigravity plan usage in Settings and Agent Mode, refreshing automatically while visible in the active app. Read-only; never changes which model runs.")
+                Text("Automatically checks plan limits through the Codex app server, Claude Code (/usage) and Google Antigravity (agy usage) while visible in the active app. Claude statistics are cached on this Mac. If you enable Usage Balancing separately, it can use these readings to select models and request additional checks.")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -270,7 +270,7 @@ struct AgentModeGeneralSettingsView: View {
             get: { globalSettings.usageLimitsDisplayEnabled() },
             set: { enabled in
                 globalSettings.setUsageLimitsDisplayEnabled(enabled)
-                UsageLimitsDisplayRuntimeBridge.applyEnabled(enabled)
+                SettingsProviderRuntimeAccess.quota?.applyAcquisitionConsent()
             }
         )
     }

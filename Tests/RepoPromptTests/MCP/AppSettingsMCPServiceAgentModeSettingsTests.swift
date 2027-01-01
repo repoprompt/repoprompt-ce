@@ -28,25 +28,24 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         return (AppSettingsMCPService(store: store), store, cleanup)
     }
 
-    /// Quota opt-in writes must apply immediately, not merely persist until Settings closes.
-    func testWriteAppliesTheRuntimeTransitionInBothDirections() async throws {
+    func testLegacyUsageKeysCannotEnableOrRevokeAccountChecks() async throws {
         let (service, store, cleanup) = try makeQuotaService()
         defer { cleanup() }
-        let original = CodexUsageQuotaRuntimeBridge.applyEnabled
-        defer { CodexUsageQuotaRuntimeBridge.applyEnabled = original }
-        var transitions: [Bool] = []
-        CodexUsageQuotaRuntimeBridge.applyEnabled = { transitions.append($0) }
-        XCTAssertFalse(store.codexUsageQuotaEnabled(), "production default is off")
-        _ = try await service.handleForTesting([
-            "op": .string("set"), "key": .string(quotaSettingKey), "value": .bool(true)
-        ])
-        XCTAssertTrue(store.codexUsageQuotaEnabled(), "the flag persists")
-        XCTAssertEqual(transitions, [true], "and is applied immediately")
-        _ = try await service.handleForTesting([
-            "op": .string("set"), "key": .string(quotaSettingKey), "value": .bool(false)
-        ])
-        XCTAssertFalse(store.codexUsageQuotaEnabled())
-        XCTAssertEqual(transitions, [true, false], "disabling tears down without waiting for the pane to close")
+        for key in [quotaSettingKey, "agent_mode.usage_limits_display_enabled"] {
+            for enabled in [false, true] {
+                store.setUsageLimitsDisplayEnabled(enabled)
+                do {
+                    _ = try await service.handleForTesting([
+                        "op": .string("set"), "key": .string(key), "value": .bool(!enabled)
+                    ])
+                    XCTFail("A legacy MCP key changed account usage consent")
+                } catch {
+                    XCTAssertTrue(String(describing: error).contains("human"), "\(error)")
+                }
+                XCTAssertEqual(store.usageLimitsDisplayEnabled(), enabled)
+                XCTAssertFalse(store.codexUsageQuotaEnabled())
+            }
+        }
     }
 
     func testClaudeSettingDefaultsOffAndAppliesBothTransitions() async throws {
@@ -62,37 +61,28 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
                 "op": .string("set"), "key": .string("agent_mode.claude_usage_quota_enabled"), "value": .bool(enabled)
             ])
             XCTAssertEqual(store.claudeUsageQuotaEnabled(), enabled)
+            XCTAssertFalse(store.usageLimitsDisplayEnabled())
+            XCTAssertEqual(store.claudeRunTelemetryRecordingEnabled(profileID: "/fixture"), enabled)
         }
         XCTAssertEqual(transitions, [true, false])
         XCTAssertFalse(store.codexUsageQuotaEnabled(), "provider opt-ins are independent")
     }
 
-    func testUsageLimitsDisplayIsPresentationOnlyAndAppliesBothTransitions() async throws {
+    func testBothUsageKeysTrackTheSingleSettingsChoice() async throws {
         let (service, store, cleanup) = try makeQuotaService()
         defer { cleanup() }
-        let original = UsageLimitsDisplayRuntimeBridge.applyEnabled
-        defer { UsageLimitsDisplayRuntimeBridge.applyEnabled = original }
-        var transitions: [Bool] = []
-        UsageLimitsDisplayRuntimeBridge.applyEnabled = { transitions.append($0) }
-        let key = "agent_mode.usage_limits_display_enabled"
-
-        let listed = try await service.handleForTesting([
-            "op": .string("list"), "group": .string("agent_mode"), "detailed": .bool(true)
-        ])
-        let settings = try XCTUnwrap(listed.objectValue?["settings"]?.arrayValue)
-        let entry = try XCTUnwrap(settings.first { $0.objectValue?["key"]?.stringValue == key })
-        XCTAssertEqual(entry.objectValue?["type"]?.stringValue, "boolean")
-        XCTAssertEqual(entry.objectValue?["value"]?.boolValue, false, "no legacy opt-in means hidden")
-
-        for enabled in [true, false] {
-            _ = try await service.handleForTesting([
-                "op": .string("set"), "key": .string(key), "value": .bool(enabled)
+        let keys = [quotaSettingKey, "agent_mode.usage_limits_display_enabled"]
+        store.setCodexUsageQuotaEnabled(true)
+        for enabled in [false, true, false] {
+            store.setUsageLimitsDisplayEnabled(enabled)
+            let result = try await service.handleForTesting([
+                "op": .string("get"), "keys": .array(keys.map(Value.string))
             ])
-            XCTAssertEqual(store.usageLimitsDisplayEnabled(), enabled)
+            let values = try XCTUnwrap(result.objectValue?["values"]?.objectValue)
+            for key in keys {
+                XCTAssertEqual(values[key]?.boolValue, enabled)
+            }
         }
-        XCTAssertEqual(transitions, [true, false])
-        XCTAssertFalse(store.codexUsageQuotaEnabled(), "presentation never enables a source")
-        XCTAssertNil(store.claudeAccountUsageGrant(), "presentation never grants account consent")
     }
 
     func testLegacyClaudeOptInNeverCreatesAccountConsentAndNoGrantKeyExists() async throws {
@@ -106,7 +96,8 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
             "op": .string("set"), "key": .string("agent_mode.claude_usage_quota_enabled"), "value": .bool(true)
         ])
         XCTAssertNil(store.claudeAccountUsageGrant())
-        XCTAssertTrue(store.usageLimitsDisplayEnabled(), "legacy opt-in users keep a visible surface")
+        XCTAssertFalse(store.usageLimitsDisplayEnabled())
+        XCTAssertNil(store.scalarPreferences.agentMode?.usageLimitsConsentVersion)
 
         let listed = try await service.handleForTesting([
             "op": .string("list"), "group": .string("agent_mode"), "detailed": .bool(true)
@@ -121,21 +112,19 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         XCTAssertTrue(description.contains("does NOT authorize Claude account usage reads"), description)
     }
 
-    func testSettingIsReadableAndDefaultsOffInTheCatalog() async throws {
+    func testUsageSettingsAreReadOnlyAndDefaultOffInTheCatalog() async throws {
         let (service, _, cleanup) = try makeQuotaService()
         defer { cleanup() }
-        let original = CodexUsageQuotaRuntimeBridge.applyEnabled
-        defer { CodexUsageQuotaRuntimeBridge.applyEnabled = original }
-        CodexUsageQuotaRuntimeBridge.applyEnabled = { _ in }
         let listed = try await service.handleForTesting([
             "op": .string("list"), "group": .string("agent_mode"), "detailed": .bool(true)
         ])
         let settings = try XCTUnwrap(listed.objectValue?["settings"]?.arrayValue)
-        let entry = try XCTUnwrap(settings.first { $0.objectValue?["key"]?.stringValue == quotaSettingKey })
-        XCTAssertEqual(entry.objectValue?["type"]?.stringValue, "boolean")
-        XCTAssertEqual(entry.objectValue?["value"]?.boolValue, false, "observe-only feature ships off")
-        let description = try XCTUnwrap(entry.objectValue?["description"]?.stringValue)
-        XCTAssertTrue(description.contains("observe-only"))
+        for key in [quotaSettingKey, "agent_mode.usage_limits_display_enabled"] {
+            let entry = try XCTUnwrap(settings.first { $0.objectValue?["key"]?.stringValue == key })
+            XCTAssertEqual(entry.objectValue?["type"]?.stringValue, "boolean")
+            XCTAssertEqual(entry.objectValue?["value"]?.boolValue, false)
+            XCTAssertEqual(entry.objectValue?["writable"]?.boolValue, false)
+        }
     }
 
     func testOracleRosterSettingIsOrderedValidatedAndPersistedAsSchemaV7() async throws {

@@ -1173,21 +1173,17 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var codexToolSuggestionsEnabled: Bool?
         package var codexHookApprovalStrictModeEnabled: Bool?
         package var codexHookApprovalStrictModeWorkspaceOverrides: [String: Bool]?
-        /// Default-off opt-in flags only; quota readings themselves are never persisted.
-        /// `codexUsageQuotaEnabled` authorizes the Codex app-server quota source.
+        /// Historical provider choices remain decodable but never opt a user into all providers.
         package var codexUsageQuotaEnabled: Bool?
-        /// Allows explicit Antigravity CLI usage reads, never background collection.
         package var antigravityUsageQuotaEnabled: Bool?
-        /// Opt-in to on-screen refresh. Neither manual nor balancing consent implies this.
         package var antigravityUsageAutomaticRefresh: Bool?
         /// Legacy name. Gates passive Claude run rate-limit telemetry only; it never authorizes
         /// an account usage read and is never migrated into `claudeAccountUsageGrant`.
         package var claudeUsageQuotaEnabled: Bool?
-        /// Master presentation switch ("Show usage limits when available"). `nil` means
-        /// "never chosen"; the store derives it from the legacy per-provider flags.
-        /// Presentation only: it never authorizes acquisition by itself.
+        /// Without the current consent version this was a presentation-only preference.
         package var usageLimitsDisplayEnabled: Bool?
-        /// Explicit, UI-only consent to read Claude account usage for one config profile.
+        package var usageLimitsConsentVersion: Int?
+        /// Historical, profile-specific usage grants. Background balancing stays independent.
         package var claudeAccountUsageGrant: ClaudeAccountUsageGrant?
         package var claudeCLIUsageGrant: ClaudeCLIUsageGrant?
         package var claudeBalancingRefreshGrant: ClaudeCLIUsageGrant?
@@ -1233,6 +1229,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
             antigravityUsageQuotaEnabled: Bool? = nil,
             claudeUsageQuotaEnabled: Bool? = nil,
             usageLimitsDisplayEnabled: Bool? = nil,
+            usageLimitsConsentVersion: Int? = nil,
             claudeAccountUsageGrant: ClaudeAccountUsageGrant? = nil,
             claudeCLIUsageGrant: ClaudeCLIUsageGrant? = nil,
             providerConversationCleanupAction: String? = nil,
@@ -1271,6 +1268,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
             self.antigravityUsageQuotaEnabled = antigravityUsageQuotaEnabled
             self.claudeUsageQuotaEnabled = claudeUsageQuotaEnabled
             self.usageLimitsDisplayEnabled = usageLimitsDisplayEnabled
+            self.usageLimitsConsentVersion = usageLimitsConsentVersion
             self.claudeAccountUsageGrant = claudeAccountUsageGrant
             self.claudeCLIUsageGrant = claudeCLIUsageGrant
             self.providerConversationCleanupAction = providerConversationCleanupAction

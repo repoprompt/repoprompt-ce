@@ -38,7 +38,7 @@ actor ClaudeCLIUsageSource {
     typealias Collect = @Sendable (ClaudeUsageCredentialProfile, URL) async throws -> ClaudeCLIUsageRecord
     private let profileProvider: @Sendable () -> ClaudeUsageCredentialProfile
     private let consentProvider: @Sendable () async -> String?
-    private let setupConsentProvider: @Sendable () async -> String?
+    private let advisoryConsentProvider: @Sendable () async -> String?
     private let setupCommandProvider: @Sendable () async -> String
     private let collect: Collect
     private let cache: ClaudeCLIUsageCache
@@ -48,12 +48,12 @@ actor ClaudeCLIUsageSource {
         profileProvider: @escaping @Sendable () -> ClaudeUsageCredentialProfile = { .current() },
         collect: @escaping Collect = { profile, root in try await ClaudeCLIUsageSource.collectUsage(profile: profile, root: root) },
         consentProvider: @escaping @Sendable () async -> String?,
-        setupConsentProvider: (@Sendable () async -> String?)? = nil,
+        advisoryConsentProvider: @escaping @Sendable () async -> String? = { nil },
         setupCommandProvider: @escaping @Sendable () async -> String = { await ClaudeCLIUsageSource.resolveCommand() }
     ) {
         self.profileProvider = profileProvider
         self.consentProvider = consentProvider
-        self.setupConsentProvider = setupConsentProvider ?? consentProvider
+        self.advisoryConsentProvider = advisoryConsentProvider
         self.setupCommandProvider = setupCommandProvider
         self.collect = collect
         cache = ClaudeCLIUsageCache(root: root)
@@ -71,25 +71,26 @@ actor ClaudeCLIUsageSource {
 
     func read(_ context: ProviderQuotaReadContext) async throws -> ProviderQuotaSnapshot {
         let profile = profileProvider()
-        try await validate(profile)
+        try await validate(profile, advisory: context.isAdvisory)
         let record = try await collect(profile, cache.root)
-        try await validate(profile)
+        try await validate(profile, advisory: context.isAdvisory)
         guard record.isValid, !record.windows.isEmpty else { throw ProviderQuotaReadError.invalidResponse }
         // Cache is best effort. A disk failure never hides a successful provider reading.
         try? cache.save(record, profileID: profile.id)
         return record.snapshot(profileID: profile.id)
     }
 
-    private func validate(_ profile: ClaudeUsageCredentialProfile, forSetup: Bool = false) async throws {
+    private func validate(_ profile: ClaudeUsageCredentialProfile, advisory: Bool = false) async throws {
         try Task.checkCancellation()
-        let authorizedProfile = await (forSetup ? setupConsentProvider() : consentProvider())
+        let authorizedProfile = await (advisory ? advisoryConsentProvider() : consentProvider())
+        try Task.checkCancellation()
         guard authorizedProfile == profile.id, profileProvider() == profile else { throw ProviderQuotaReadError.needsConsent }
     }
 
     /// Creates an explicit user-invoked setup action; never opens Terminal or accepts trust itself.
     func prepareSetup() async throws -> URL {
         let profile = profileProvider()
-        try await validate(profile, forSetup: true)
+        try await validate(profile)
         let command = await setupCommandProvider()
         guard FileManager.default.isExecutableFile(atPath: command) else { throw ProviderQuotaReadError.cliUnavailable }
         let root = cache.root
@@ -105,7 +106,7 @@ actor ClaudeCLIUsageSource {
         let script = setup.appendingPathComponent("Set up Claude usage.command")
         try CLIUsagePrivateFiles.write(Data(Self.setupScript(command: command, profile: profile, workdir: workdir, settings: settings, mcp: mcp).utf8), to: script)
         guard chmod(script.path, 0o700) == 0 else { throw ProviderQuotaReadError.transport }
-        try await validate(profile, forSetup: true)
+        try await validate(profile)
         return script
     }
 

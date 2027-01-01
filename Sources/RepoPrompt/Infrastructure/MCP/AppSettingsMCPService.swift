@@ -16,6 +16,8 @@ final class AppSettingsMCPService: Service {
     private static let humanOnlySettingKeys: Set<String> = [
         "agent_mode.codex_hook_approval_strict_mode_enabled",
         "agent_mode.codex_hook_approval_strict_mode_workspace_overrides",
+        "agent_mode.usage_limits_display_enabled",
+        "agent_mode.codex_usage_quota_enabled",
         "file_system.respect_gitignore"
     ]
 
@@ -861,7 +863,7 @@ private enum AppSettingsMCPRegistry {
             key: "agent_mode.claude_usage_quota_enabled",
             group: "agent_mode",
             label: "Claude Run Rate-Limit Telemetry (Passive)",
-            description: "Default-off passive diagnostics: records rate-limit events reported during new first-party Claude runs. Starts no request or polling and never reads Claude credentials. This setting does NOT authorize Claude account usage reads; that requires an explicit Connect in Settings, which is not available over MCP. Does not affect routing.",
+            description: "Default-off passive diagnostics: records rate-limit events reported during new first-party Claude runs. Starts no request or polling and never reads Claude credentials. This setting does NOT authorize Claude account usage reads; enable those in Settings → Agent Mode → Overview. Does not affect routing.",
             read: { .bool($0.claudeUsageQuotaEnabled()) },
             write: { try $0.setClaudeUsageQuotaEnabled(requiredBool(from: $1)) },
             afterWrite: { _, value, _ in
@@ -873,30 +875,17 @@ private enum AppSettingsMCPRegistry {
             key: "agent_mode.usage_limits_display_enabled",
             group: "agent_mode",
             label: "Show Usage Limits When Available",
-            description: "Shows and automatically refreshes Codex, Claude, and Google Antigravity plan usage in Settings and Agent Mode while visible in the active app. Read-only; never changes which model runs. When unset, follows legacy usage opt-ins. Quota values are not exposed over MCP.",
+            description: "The Overview switch shows and automatically refreshes Codex, Claude and Antigravity plan usage. Separately enabled Usage Balancing can use these readings. Change this in Settings → Agent Mode → Overview. MCP cannot read quota values.",
             read: { .bool($0.usageLimitsDisplayEnabled()) },
-            write: { try $0.setUsageLimitsDisplayEnabled(requiredBool(from: $1)) },
-            afterWrite: { _, value, _ in
-                guard let enabled = value.boolValue else { return }
-                UsageLimitsDisplayRuntimeBridge.applyEnabled(enabled)
-            }
+            write: { _, _ in throw MCPError.invalidParams("Change usage in Agent Mode → Overview.") }
         ),
         boolSetting(
             key: "agent_mode.codex_usage_quota_enabled",
             group: "agent_mode",
-            label: "Codex Usage Quota (Observe-Only)",
-            description: "Opt-in, observe-only display of Codex account usage limits in Settings. Defaults off. When off, RepoPrompt starts no quota app-server client, process, subscription, or polling. This setting only controls visibility: quota readings never influence model routing, candidate selection, or Agent Mode behavior. Quota values themselves are not exposed over MCP.",
-            read: { .bool($0.codexUsageQuotaEnabled()) },
-            write: { try $0.setCodexUsageQuotaEnabled(requiredBool(from: $1)) },
-            // Persisting the flag is not the same as applying it. Without this, disabling
-            // over MCP would leave an already-visible pane observing, so the service would
-            // keep its app-server process alive until the pane happened to close. Enabling
-            // still creates no transport on its own: the service only starts once a surface
-            // actually subscribes.
-            afterWrite: { _, value, _ in
-                guard let enabled = value.boolValue else { return }
-                CodexUsageQuotaRuntimeBridge.applyEnabled(enabled)
-            }
+            label: "Show Usage Limits (Legacy Codex Key)",
+            description: "Read-only alias for agent_mode.usage_limits_display_enabled. Use Settings → Agent Mode → Overview to change automatic plan checks for all three providers.",
+            read: { .bool($0.usageLimitsDisplayEnabled()) },
+            write: { _, _ in throw MCPError.invalidParams("Change usage in Agent Mode → Overview.") }
         ),
         stringEnumSetting(
             key: "agent_mode.provider_conversation_cleanup_action",

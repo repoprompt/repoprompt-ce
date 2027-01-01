@@ -35,46 +35,50 @@ telemetry uses the signed bundle's `RepoPromptSentryDSN` instead.
 
 ## Account usage limits (separate from diagnostic telemetry)
 
-The optional usage-limit display is controlled by **Settings → Agent Mode → Overview →
-Show usage limits when available**. This presentation preference does not authorize credential
-access or change model selection. Codex usage must be enabled separately; it uses a dedicated
-Codex app-server account read and account notifications without creating a conversation.
+**Settings → Agent Mode → Overview → Show usage limits when available** enables
+automatic checks for Codex, Claude and Google Antigravity. The switch starts off,
+including on upgrade. Prior display preferences, passive diagnostics and individual
+provider grants do not enable these checks. MCP can report the switch state through
+the display key and its legacy Codex alias. Only a person in Settings can change it.
+MCP does not expose the readings.
 
-Claude usage requires explicit **Connect Claude usage** consent in CLI Providers for one Claude
-Code config-folder profile. Prior OAuth consent does not authorize this changed method. A short-lived,
-hidden terminal process runs the user's unmodified Claude Code, opens its built-in `/usage`, and
-consumes its documented status-line JSON. RepoPrompt does not read Claude login tokens or call
-account endpoints itself. Claude Code owns authentication, including any refresh it performs, and
-may update its own ordinary session bookkeeping. RepoPrompt writes only per-run settings in a
-private app-owned directory, never user/project Claude settings. User/project setting sources are
-excluded, explicit hooks are empty, and tools/MCP servers are disabled; managed policy is not
-bypassed. `disableAllHooks` is deliberately omitted because Claude also uses it to suppress the
-status-line collector. No model prompt is submitted and no trust or login prompt is approved
-automatically. If CLI setup prevents startup, the read fails closed.
-The first **Connect and open setup** confirmation opens Terminal for the user to approve the
-helper folder or sign in themselves. A clearly styled **Finish Claude setup…** action is also
-available beside unavailable readings, with another setup action under Details. Each uses that
-same isolated folder/configuration, sends no model message, and opens Terminal only after an
-explicit user confirmation. The first Connect defers collection until the user chooses
-**Check usage after setup**. Pending setup remains visible after a restart and is not reported as
-completed collection. Preparing setup requires profile-scoped consent, not completed setup;
-background collection still requires both. If Terminal cannot open the prepared helper, the
-setup sheet shows the concrete error and a selectable, copyable manual command with trust/sign-in
-and completion instructions. Setup completion starts a new generation so a pre-setup failure
-cannot consume the ordinary Refresh cooldown. Normal refreshes remain hidden.
+While a usage surface is visible and the app is active, RepoPrompt refreshes that
+provider's limits. Activity, including completed turns, can prompt a refresh.
+You can also refresh manually. Hiding the surface stops scheduled display checks.
+An in-progress read can finish. Turning the switch off stops acquisition and removes
+the local Claude statistics cache.
 
-Claude checks once when usage is first demanded after launch/enable, plus manual Refresh with a
-60-second minimum gap. There is no periodic Claude polling or permanent helper. Hidden surfaces or
-the master preference being off cancel active collection. The local statistics cache is loaded before
-the startup refresh and retains the original observation date; expired/aged values remain stale.
-Only percentages, reset times and non-secret cache/profile metadata are persisted in private files.
-Account identity is unknown, so these readings cannot supply routing eligibility or account-balancing
-signals. Disconnect removes the statistics cache. Codex snapshots remain in memory in this change.
+- **Codex** uses a dedicated Codex app-server client for account reads and notifications.
+- **Claude** runs Claude Code's `/usage` in a short-lived terminal process and reads
+  status-line JSON. Claude Code manages authentication and may update its own session
+  records. RepoPrompt does not read login tokens or call Claude account endpoints
+  directly. It stores only percentages, reset times and cache/profile metadata in
+  private files. Cached figures keep their observation dates. Account identity
+  within a config profile is unverified. Anthropic has not explicitly approved
+  automated monitoring through this CLI feature.
+- **Google Antigravity** checks `agy usage --json` using the CLI sign-in. It can
+  differ from the account behind a managed ACP session. Antigravity and Codex
+  readings stay in memory.
 
-The Claude-only opt-in disclosure explains this method and that Anthropic has not explicitly approved
-automated usage monitoring; using documented CLI features is not a compliance guarantee. Account
-identities, credentials and raw terminal output are not logged or sent to diagnostic telemetry. Legacy
-Claude run-event telemetry remains separate and cannot authorize usage collection.
+For Claude, RepoPrompt uses a private helper directory and isolated settings.
+User and project setting sources are excluded. Hooks are empty except for the
+status-line collector, tools and MCP servers are disabled, and managed policies
+still apply. If folder trust or login is needed, **Finish Claude setup…** asks
+before opening Terminal. You decide whether to trust the folder and sign in.
+Quit Claude and choose **Check usage after setup**. A failed Terminal launch
+offers a copyable command. No model message is sent or trust prompt accepted
+automatically.
+
+**Usage Balancing** is a separate choice. When both features are on it can use fresh
+readings to select a model and request extra checks on routing activity while the app
+is active. Claude and Antigravity each require a separate background refresh opt-in.
+Claude requires a matching profile and Antigravity requires the same CLI runtime as
+Agent Mode. Balancing never consumes Claude SDK events.
+
+The display can use rate-limit events already included in first-party Claude runs.
+The independent diagnostics option in CLI Providers also permits recording these
+events with the display off. It never starts account reads. RepoPrompt does not send
+account identities, credentials or raw terminal output to diagnostic telemetry.
 
 ## Agent Mode Re-prompt (model requests, not telemetry)
 

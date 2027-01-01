@@ -1561,9 +1561,8 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         updateAgentModeScalar(commit: commit) { $0.claudeUsageQuotaEnabled = enabled }
     }
 
-    /// Master presentation switch. An explicit choice wins; otherwise users who opted into
-    /// either legacy per-provider surface keep seeing usage. This is a pure read: it neither
-    /// persists the derived value nor authorizes any acquisition source.
+    /// Only an explicit choice under the unified automatic-read disclosure grants access.
+    /// Older flags covered presentation, passive events or an individual provider.
     package func usageLimitsDisplayEnabled() -> Bool {
         Self.resolvedUsageLimitsDisplayEnabled(scalarPreferences.agentMode)
     }
@@ -1571,15 +1570,14 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     package nonisolated static func resolvedUsageLimitsDisplayEnabled(
         _ settings: GlobalScalarPreferences.AgentModeSettings?
     ) -> Bool {
-        if let explicit = settings?.usageLimitsDisplayEnabled { return explicit }
-        return settings?.codexUsageQuotaEnabled == true
-            || settings?.claudeUsageQuotaEnabled == true
-            || settings?.antigravityUsageQuotaEnabled == true
-            || settings?.claudeCLIUsageGrant?.isReady == true
+        settings?.usageLimitsConsentVersion == 1 && settings?.usageLimitsDisplayEnabled == true
     }
 
     package func setUsageLimitsDisplayEnabled(_ enabled: Bool, commit: Bool = true) {
-        updateAgentModeScalar(commit: commit) { $0.usageLimitsDisplayEnabled = enabled }
+        updateAgentModeScalar(commit: commit) {
+            $0.usageLimitsDisplayEnabled = enabled
+            $0.usageLimitsConsentVersion = 1
+        }
     }
 
     /// UI-only consent record. Deliberately has no MCP writer.
