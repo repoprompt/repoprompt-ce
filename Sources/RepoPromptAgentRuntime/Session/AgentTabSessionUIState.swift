@@ -47,6 +47,9 @@ package struct AgentTabSessionUIState {
     package var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
     package var displayProjectionSyncState: AgentDerivedTranscriptSyncState?
     package var displayProjectionTranscriptRevision: UInt64?
+    /// `remoteTranscriptMutationRevision` at which `transcriptProjectionCounts` was proven to match
+    /// `AgentTranscriptProjectionBuilder.projectionCounts(for: transcript, replyPresentation: true)`.
+    package var validatedReplyPresentationProjectionCountsRevision: UInt64?
 
     // MARK: - Transient Auto-Effort Feedback, Running Status & Streaming Display Buffers
 
@@ -163,7 +166,10 @@ package extension AgentTabSession {
 
     var transcriptProjectionCounts: AgentTranscriptProjectionCounts {
         get { uiState.transcriptProjectionCounts }
-        set { uiState.transcriptProjectionCounts = newValue }
+        set {
+            uiState.transcriptProjectionCounts = newValue
+            uiState.validatedReplyPresentationProjectionCountsRevision = nil
+        }
     }
 
     var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot {

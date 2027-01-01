@@ -314,8 +314,14 @@ package final class AgentSessionObservationRuntime {
 
     private func derivedTranscriptProjectionLooksStale(for session: AgentTabSession) -> Bool {
         guard !session.transcript.turns.isEmpty else { return false }
-        let expectedCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: session.transcript, replyPresentation: true)
-        if session.transcriptProjectionCounts != expectedCounts { return true }
+        let expectedCounts: AgentTranscriptProjectionCounts
+        if session.uiState.validatedReplyPresentationProjectionCountsRevision == session.remoteTranscriptMutationRevision {
+            expectedCounts = session.transcriptProjectionCounts
+        } else {
+            expectedCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: session.transcript, replyPresentation: true)
+            if session.transcriptProjectionCounts != expectedCounts { return true }
+            session.uiState.validatedReplyPresentationProjectionCountsRevision = session.remoteTranscriptMutationRevision
+        }
         let presentedWorkingCount = AgentTranscriptProjectionBuilder.presentedItemCount(
             for: session.workingTranscriptProjection.workingBlocks
         )

@@ -177,7 +177,16 @@ struct AgentTranscriptDisclosure: DynamicProperty {
 @MainActor
 @Observable
 final class AgentTranscriptUIStore {
+    private struct CachedRenderEntries {
+        let entries: AgentTranscriptRenderEntries
+        var accessSequence: UInt64
+    }
+
+    private static let maxCachedRenderEntriesTabs = 16
+
     @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    @ObservationIgnored private var cachedRenderEntriesByTabID: [UUID: CachedRenderEntries] = [:]
+    @ObservationIgnored private var renderEntriesCacheClock: UInt64 = 0
     @ObservationIgnored private let paneTargetSubject = CurrentValueSubject<AgentTranscriptPaneTarget, Never>(
         AgentTranscriptUISnapshot.empty.paneTarget
     )
@@ -226,21 +235,53 @@ final class AgentTranscriptUIStore {
         }
         var snapshot = snapshot
         let recentAssistantIDs = snapshot.presentation.metadata.recentAssistantItemIDs
+        let blocks = snapshot.presentation.visibleBlocks
         let sameTabScope = self.snapshot.currentTabID == snapshot.currentTabID
             && self.snapshot.presentation.tabID == snapshot.presentation.tabID
             && self.snapshot.paneTarget == snapshot.paneTarget
+        let cacheTabID = snapshot.presentation.tabID ?? snapshot.currentTabID
         if snapshot.renderEntries == nil {
             if sameTabScope,
                let existing = self.snapshot.renderEntries,
-               existing.matches(blocks: snapshot.presentation.visibleBlocks, recentAssistantItemIDs: recentAssistantIDs)
+               existing.matches(blocks: blocks, recentAssistantItemIDs: recentAssistantIDs)
             {
                 snapshot.renderEntries = existing
+            } else if let cacheTabID,
+                      var cached = cachedRenderEntriesByTabID[cacheTabID],
+                      cached.entries.matches(blocks: blocks, recentAssistantItemIDs: recentAssistantIDs)
+            {
+                renderEntriesCacheClock &+= 1
+                cached.accessSequence = renderEntriesCacheClock
+                cachedRenderEntriesByTabID[cacheTabID] = cached
+                snapshot.renderEntries = cached.entries
             } else {
+                let reusable = sameTabScope
+                    ? self.snapshot.renderEntries
+                    : cacheTabID.flatMap { cachedRenderEntriesByTabID[$0]?.entries }
                 snapshot.renderEntries = .init(
-                    blocks: snapshot.presentation.visibleBlocks,
+                    blocks: blocks,
                     recentAssistantItemIDs: recentAssistantIDs,
-                    reusing: sameTabScope ? self.snapshot.renderEntries : nil
+                    reusing: reusable
                 )
+            }
+        }
+        if let cacheTabID {
+            if snapshot.panePresentation == .transcript, !blocks.isEmpty, let entries = snapshot.renderEntries {
+                renderEntriesCacheClock &+= 1
+                cachedRenderEntriesByTabID[cacheTabID] = CachedRenderEntries(
+                    entries: entries,
+                    accessSequence: renderEntriesCacheClock
+                )
+                if cachedRenderEntriesByTabID.count > Self.maxCachedRenderEntriesTabs,
+                   let lruTabID = cachedRenderEntriesByTabID.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key
+                {
+                    cachedRenderEntriesByTabID.removeValue(forKey: lruTabID)
+                }
+            } else if blocks.isEmpty,
+                      snapshot.panePresentation != .resolving,
+                      snapshot.panePresentation != .restoring
+            {
+                cachedRenderEntriesByTabID.removeValue(forKey: cacheTabID)
             }
         }
         #if DEBUG

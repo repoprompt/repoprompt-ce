@@ -801,6 +801,89 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(customSelection.modelRaw, "stub-model")
     }
 
+    func testValidatedProjectionCountsCacheDetectsTamperingAndResetsOnTranscriptMutation() async {
+        let (scope, session) = makeLoadedWriter()
+        let reader = scope.presentation.observeTranscriptChanges(for: session) {}
+        defer { reader.cancel() }
+
+        session.appendItem(.user("First prompt", sequenceIndex: 0))
+        session.appendItem(.assistant("First answer", sequenceIndex: 1))
+        if let task = session.derivedTranscriptRefreshTask {
+            await task.value
+        }
+
+        XCTAssertEqual(
+            session.uiState.validatedReplyPresentationProjectionCountsRevision,
+            session.remoteTranscriptMutationRevision
+        )
+        XCTAssertFalse(
+            scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                for: session,
+                reason: .liveMutation,
+                validateProjectionIntegrity: true
+            )
+        )
+
+        // Direct count tampering must clear the cached revision and trigger catch-up.
+        session.transcriptProjectionCounts = .zero
+        XCTAssertNil(session.uiState.validatedReplyPresentationProjectionCountsRevision)
+        XCTAssertTrue(
+            scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                for: session,
+                reason: .liveMutation,
+                validateProjectionIntegrity: true
+            )
+        )
+        if let task = session.derivedTranscriptRefreshTask {
+            await task.value
+        }
+        XCTAssertEqual(
+            session.uiState.validatedReplyPresentationProjectionCountsRevision,
+            session.remoteTranscriptMutationRevision
+        )
+
+        // Truncated working blocks must still be caught even when counts are validated.
+        session.workingTranscriptProjection = .empty
+        session.transcriptProjection = .empty
+        XCTAssertTrue(
+            scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                for: session,
+                reason: .liveMutation,
+                validateProjectionIntegrity: true
+            )
+        )
+        if let task = session.derivedTranscriptRefreshTask {
+            await task.value
+        }
+        XCTAssertFalse(session.workingTranscriptProjection.workingBlocks.isEmpty)
+    }
+
+    func testPersistedTranscriptOnlyMatchesFullPersistedPipeline() {
+        let callID = UUID()
+        let items: [AgentChatItem] = [
+            .user("Inspect the workspace", sequenceIndex: 0),
+            .toolCall(name: "read_file", invocationID: callID, argsJSON: #"{"path":"a.swift"}"#, sequenceIndex: 1),
+            .toolResult(name: "read_file", invocationID: callID, resultJSON: #"{"status":"success","content":"let x = 1"}"#, isError: false, sequenceIndex: 2),
+            .assistant("Done.", sequenceIndex: 3)
+        ]
+        let transcript = AgentTranscriptIO.buildTranscript(
+            from: items,
+            terminalState: .completed,
+            nextSequenceIndex: 4,
+            compact: true
+        )
+        let full = AgentTranscriptPolicyPipeline.persistedTranscript(from: transcript)
+        let transcriptOnly = AgentTranscriptPolicyPipeline.persistedTranscriptOnly(from: transcript)
+        XCTAssertEqual(transcriptOnly, full.transcript)
+
+        // Runtime materialization of an already-normalized transcript must match on repeat.
+        let firstRuntime = AgentTranscriptPolicyPipeline.runtimeTranscript(transcript)
+        let secondRuntime = AgentTranscriptPolicyPipeline.runtimeTranscript(firstRuntime.transcript)
+        XCTAssertEqual(secondRuntime.transcript, firstRuntime.transcript)
+        XCTAssertEqual(secondRuntime.projection, firstRuntime.projection)
+        XCTAssertEqual(secondRuntime.visibleToolResultRowIDs, firstRuntime.visibleToolResultRowIDs)
+    }
+
     @MainActor
     private final class Events {
         var activity: [Bool] = []

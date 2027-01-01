@@ -83,6 +83,11 @@ package enum AgentSessionTranscriptRuntime {
         session.derivedTranscriptSyncState = resolvedSyncState
         session.displayProjectionSyncState = resolvedSyncState
         session.displayProjectionTranscriptRevision = session.remoteTranscriptMutationRevision
+        if presentation.projectionCounts.defaultPresentedRowCount
+            == AgentTranscriptProjectionBuilder.presentedItemCount(for: presentation.workingProjection.workingBlocks)
+        {
+            session.uiState.validatedReplyPresentationProjectionCountsRevision = session.remoteTranscriptMutationRevision
+        }
         return true
     }
 

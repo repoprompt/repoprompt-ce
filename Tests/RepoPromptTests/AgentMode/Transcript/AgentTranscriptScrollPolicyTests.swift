@@ -1861,6 +1861,80 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         XCTAssertEqual(store.snapshot.renderEntries?.entries.first?.block.rows.first?.text, "changed")
     }
 
+    func testTranscriptUIStoreReusesCachedRenderEntriesAcrossTabSwitches() throws {
+        let store = AgentTranscriptUIStore()
+        let tabA = UUID()
+        let tabB = UUID()
+        let itemA = AgentChatItem.assistant("Tab A reply", sequenceIndex: 1)
+        let blockA = AgentTranscriptRenderBlock(
+            id: "block:\(itemA.id.uuidString)",
+            kind: .standaloneAssistant,
+            turnID: UUID(),
+            retentionTier: .full,
+            rows: [itemA],
+            isArchived: false,
+            primaryAnchor: nil,
+            anchorActivityID: itemA.id,
+            activityIDs: [itemA.id]
+        )
+        let itemB = AgentChatItem.assistant("Tab B reply", sequenceIndex: 1)
+        let blockB = AgentTranscriptRenderBlock(
+            id: "block:\(itemB.id.uuidString)",
+            kind: .standaloneAssistant,
+            turnID: UUID(),
+            retentionTier: .full,
+            rows: [itemB],
+            isArchived: false,
+            primaryAnchor: nil,
+            anchorActivityID: itemB.id,
+            activityIDs: [itemB.id]
+        )
+
+        var snapA = AgentTranscriptUISnapshot.empty
+        snapA.currentTabID = tabA
+        snapA.presentation = AgentTranscriptPresentationSnapshot(
+            tabID: tabA,
+            revision: 1,
+            visibleBlocks: [blockA],
+            workingBlocks: [blockA],
+            visibleRows: [itemA],
+            workingRows: [itemA],
+            metadata: .init(recentAssistantItemIDs: [itemA.id])
+        )
+        snapA.presentationRevision = 1
+        snapA.panePresentation = .transcript
+
+        var snapB = AgentTranscriptUISnapshot.empty
+        snapB.currentTabID = tabB
+        snapB.presentation = AgentTranscriptPresentationSnapshot(
+            tabID: tabB,
+            revision: 1,
+            visibleBlocks: [blockB],
+            workingBlocks: [blockB],
+            visibleRows: [itemB],
+            workingRows: [itemB],
+            metadata: .init(recentAssistantItemIDs: [itemB.id])
+        )
+        snapB.presentationRevision = 1
+        snapB.panePresentation = .transcript
+
+        store.update(snapA)
+        let initialA = try XCTUnwrap(store.snapshot.renderEntries)
+
+        store.update(snapB)
+        XCTAssertEqual(store.snapshot.currentTabID, tabB)
+
+        // Switching back to unchanged Tab A reuses its cached render entries buffer in O(1).
+        snapA.renderEntries = nil
+        store.update(snapA)
+        let restoredA = try XCTUnwrap(store.snapshot.renderEntries)
+        initialA.entries.withUnsafeBufferPointer { before in
+            restoredA.entries.withUnsafeBufferPointer { after in
+                XCTAssertEqual(before.baseAddress, after.baseAddress)
+            }
+        }
+    }
+
     func testBulkToolDisclosureOverridesAndAllowsIndividualToggle() {
         let store = AgentTranscriptDisclosureStore()
         let workspaceID = UUID()
