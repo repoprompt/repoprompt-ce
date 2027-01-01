@@ -1561,23 +1561,21 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         updateAgentModeScalar(commit: commit) { $0.claudeUsageQuotaEnabled = enabled }
     }
 
-    /// Only an explicit choice under the unified automatic-read disclosure grants access.
-    /// Older flags covered presentation, passive events or an individual provider.
+    /// Usage is on by default for new and upgraded profiles. Provisional defaults
+    /// from a failed settings load must not override an unreadable opt-out.
     package func usageLimitsDisplayEnabled() -> Bool {
-        Self.resolvedUsageLimitsDisplayEnabled(scalarPreferences.agentMode)
-    }
-
-    package nonisolated static func resolvedUsageLimitsDisplayEnabled(
-        _ settings: GlobalScalarPreferences.AgentModeSettings?
-    ) -> Bool {
-        settings?.usageLimitsConsentVersion == 1 && settings?.usageLimitsDisplayEnabled == true
+        if let enabled = scalarPreferences.agentMode?.usageLimitsDisplayEnabled { return enabled }
+        switch persistenceBlockReason {
+        case nil, .saveFailed, .writerBusy:
+            // An unrelated write failure does not invalidate a loaded preference.
+            return true
+        default:
+            return false
+        }
     }
 
     package func setUsageLimitsDisplayEnabled(_ enabled: Bool, commit: Bool = true) {
-        updateAgentModeScalar(commit: commit) {
-            $0.usageLimitsDisplayEnabled = enabled
-            $0.usageLimitsConsentVersion = 1
-        }
+        updateAgentModeScalar(commit: commit) { $0.usageLimitsDisplayEnabled = enabled }
     }
 
     /// UI-only consent record. Deliberately has no MCP writer.
@@ -1599,7 +1597,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     /// Either the diagnostics toggle (`claudeUsageQuotaEnabled`, unchanged meaning) or the
     /// connected Claude usage display is sufficient. The events are part of the run's own
     /// output: recording them starts no read, process, or request and touches no credential,
-    /// so the display connection the user already granted covers showing them. They remain
+    /// so the usage switch also controls showing them. They remain
     /// display-only; routing and balancing never consume SDK telemetry.
     package func claudeRunTelemetryRecordingEnabled(profileID: String) -> Bool {
         claudeUsageQuotaEnabled() || claudeUsageDisplayConsented(profileID: profileID)

@@ -349,28 +349,25 @@ final class ModelRouterSettingsPersistenceTests: XCTestCase {
                 isAppActive: { false },
                 budgetURL: file.fileURL.deletingLastPathComponent().appendingPathComponent("budget.json")
             )
+            XCTAssertTrue(store.usageLimitsDisplayEnabled())
             XCTAssertFalse(owner.hasObserverDemand)
             XCTAssertFalse(store.modelRouterConfiguration().enabled)
 
-            // Balancing alone without Overview's usage toggle creates no observer demand.
+            // The default display setting allows passive leases once balancing is enabled.
             store.setUsageBalancingEnabled(true)
             XCTAssertTrue(store.setModelRouterCustomInstructions("Prefer Claude for execution"))
             advisor.onRoutingActivity?()
-            XCTAssertFalse(owner.hasObserverDemand, "Usage limits switch must be on for routing leases")
+            XCTAssertTrue(owner.hasObserverDemand)
 
-            // Turning on Overview's single switch enables passive routing leases (without starting provider IO).
+            store.setUsageLimitsDisplayEnabled(false, commit: false)
+            advisor.onRoutingActivity?()
+            XCTAssertFalse(owner.hasObserverDemand, "Turning usage off drops all routing leases")
+
             store.setUsageLimitsDisplayEnabled(true, commit: false)
             advisor.onRoutingActivity?()
             XCTAssertTrue(owner.hasObserverDemand)
 
-            // Turning Overview's switch back off drops all routing leases.
-            store.setUsageLimitsDisplayEnabled(false, commit: false)
-            advisor.onRoutingActivity?()
-            XCTAssertFalse(owner.hasObserverDemand)
-
-            // Overview's switch alone without Usage Balancing creates no routing leases.
             store.setUsageBalancingEnabled(false)
-            store.setUsageLimitsDisplayEnabled(true, commit: false)
             advisor.onRoutingActivity?()
             XCTAssertFalse(owner.hasObserverDemand)
             withExtendedLifetime(owner) {}
