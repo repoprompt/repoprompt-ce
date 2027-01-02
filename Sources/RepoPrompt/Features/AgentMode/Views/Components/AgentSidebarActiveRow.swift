@@ -270,6 +270,17 @@ final class AgentSidebarActiveRowActions {
         }
     }
 
+    func isCurrentArchivedSessionID(_ id: UUID, for model: AgentSidebarArchivedRowModel) -> Bool {
+        guard let agentModeVM, let workspaceID = model.workspaceID,
+              agentModeVM.workspaceManager?.activeWorkspaceID == workspaceID,
+              let snapshot = promptManager?.sidebarWorkspaceSnapshot, snapshot.workspaceID == workspaceID,
+              let tab = snapshot.stashedTabs.first(where: { $0.id == model.stashedID && $0.tab.id == model.tabID })
+        else { return false }
+        if let explicit = tab.tab.activeAgentSessionID { return explicit == id }
+        return agentModeVM.archivedSessionTabsForSidebarSnapshot([tab], searchText: "", prepareSortedRows: true)
+            .sessionIDByStashedTabID[model.stashedID] == id
+    }
+
     func handleArchivedSelectionGesture(
         _ gesture: AgentSidebarSelectionGesture,
         model: AgentSidebarArchivedRowModel
@@ -649,8 +660,7 @@ struct AgentSidebarActiveRow: View, Equatable {
 }
 
 /// Value-type render identity for one archived sidebar row. Carries only the rendered metadata
-/// (not full `ComposeTabState` prompt/selection payloads) so equality stays O(1) and SwiftUI skips
-/// diffing unchanged archived rows just like active rows.
+/// so AppKit can skip unchanged rows without comparing prompt or selection payloads.
 struct AgentSidebarArchivedRowModel: Equatable {
     let stashedID: UUID
     let tabID: UUID
@@ -668,36 +678,5 @@ struct AgentSidebarArchivedRowModel: Equatable {
 
     var identity: AgentSidebarSelectionIdentity {
         .archived(stashedTabID: stashedID, tabID: tabID)
-    }
-}
-
-struct AgentSidebarArchivedRow: View, Equatable {
-    let stashed: StashedTab
-    let model: AgentSidebarArchivedRowModel
-    let actions: AgentSidebarActiveRowActions
-
-    static func == (lhs: AgentSidebarArchivedRow, rhs: AgentSidebarArchivedRow) -> Bool {
-        lhs.model == rhs.model && lhs.actions === rhs.actions
-    }
-
-    var body: some View {
-        let model = model
-        let actions = actions
-        AgentStashedSessionRow(
-            stashed: stashed,
-            createdByLabel: model.creatorDisplayName,
-            onOpenCreator: { actions.openArchivedCreator(model) },
-            isSelected: model.isSelected,
-            showsSelectionPresentation: model.showsSelectionPresentation,
-            isInteractionEnabled: model.isInteractionEnabled,
-            commandProgressKind: model.commandProgressKind,
-            onSelectionGesture: { gesture in
-                actions.handleArchivedSelectionGesture(gesture, model: model)
-            },
-            onRestore: { actions.restoreArchived(model) },
-            onDelete: { actions.deleteArchived(model) },
-            sessionIDCopyAction: .systemClipboard(sessionID: model.sessionID),
-            metrics: model.metrics
-        )
     }
 }

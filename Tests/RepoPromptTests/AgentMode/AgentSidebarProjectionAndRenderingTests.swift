@@ -2540,6 +2540,130 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         XCTAssertTrue(lookups.isEmpty, "A viewport pass over retained rows must reuse their oversight facts")
     }
 
+    func testArchivedRowsAndDateHeadersRenderAsPureAppKitNativeCellsWithoutNSHostingView() async throws {
+        let fixture = try await makeFixture(archivedCount: Self.rowCount)
+        fixture.vm.ui.sessionSidebar.setSidebarTab(.all)
+        fixture.vm.ui.sessionSidebar.setSortMode(.recentActivity)
+        fixture.vm.sessionSidebarSearchText = "ArchivedWorkload"
+
+        var rendered: Set<UUID> = []
+        AgentSidebarRowRenderProbe.onStashedRowBody = { rendered.insert($0) }
+        defer { AgentSidebarRowRenderProbe.onStashedRowBody = nil }
+
+        let host = NSHostingView(rootView: sidebar(for: fixture.state, tabID: fixture.tabs[0].id))
+        host.frame = fixture.host.frame
+        host.layoutSubtreeIfNeeded()
+
+        let scrollView = try XCTUnwrap(findAppKitSidebarScrollView(in: host))
+        let document = scrollView.sidebarDocumentView
+        let nativeCells = document.subviews.compactMap { $0 as? any AppKitSidebarCellView }
+            .filter { $0.cellKind != .hosted }
+        let archivedCells = nativeCells.compactMap { $0 as? AppKitSidebarArchivedRowCellView }
+
+        XCTAssertFalse(archivedCells.isEmpty, "Archived search must mount pure AppKit archived row cells")
+        let header = try XCTUnwrap(nativeCells.compactMap { $0 as? AppKitSidebarDateHeaderCellView }.first)
+        XCTAssertEqual(header.accessibilityRole(), NSAccessibility.Role(rawValue: "AXHeading"))
+        XCTAssertFalse(try XCTUnwrap(header.accessibilityLabel()).isEmpty)
+        let initialCells = try Dictionary(uniqueKeysWithValues: archivedCells.map { cell in
+            try (ObjectIdentifier(cell), XCTUnwrap(cell.rowID))
+        })
+        XCTAssertFalse(rendered.isEmpty)
+        XCTAssertLessThan(rendered.count, Self.rowCount)
+
+        for cell in nativeCells {
+            XCTAssertFalse(
+                containsNSHostingView(in: cell),
+                "Pure AppKit sidebar cells must not embed any NSHostingView"
+            )
+        }
+
+        // Scroll deeper into archived results and confirm native cell recycling + bounded mount count.
+        let initialRendered = rendered
+        let targetY = max(0, (document.frame.height - scrollView.contentView.bounds.height) / 2)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scrollView.reconcileViewport()
+
+        XCTAssertLessThan(document.mountedRowCount, Self.rowCount / 2)
+        XCTAssertGreaterThan(rendered.count, initialRendered.count)
+        let current = document.subviews.compactMap { $0 as? AppKitSidebarArchivedRowCellView }
+        XCTAssertTrue(current.contains { cell in
+            guard let priorID = initialCells[ObjectIdentifier(cell)] else { return false }
+            return cell.rowID != nil && cell.rowID != priorID
+        }, "Scrolling should rebind a previously mounted native cell")
+    }
+
+    func testArchivedPressUsesSelectionAndChecksTheLiveStashBeforeCopying() async throws {
+        let fixture = try await makeFixture(archivedCount: 2)
+        let sidebar = fixture.vm.ui.sessionSidebar
+        sidebar.setSidebarTab(.all)
+        let snapshot = try XCTUnwrap(fixture.state.promptManager.sidebarWorkspaceSnapshot)
+        let actions = AgentSidebarActiveRowActions()
+        actions.bind(agentModeVM: fixture.vm, promptManager: fixture.state.promptManager)
+        let rows = snapshot.stashedTabs.map { stashed in
+            AgentSidebarArchivedRowModel(
+                stashedID: stashed.id, tabID: stashed.tab.id, title: stashed.tab.name, isPinned: false,
+                workspaceID: snapshot.workspaceID, sessionID: stashed.tab.activeAgentSessionID,
+                creatorSessionID: nil, creatorDisplayName: nil, isSelected: true,
+                showsSelectionPresentation: true, isInteractionEnabled: true,
+                commandProgressKind: nil, metrics: .init(fontPreset: .normal)
+            )
+        }
+        let first = try XCTUnwrap(rows.first)
+        let second = try XCTUnwrap(rows.dropFirst().first)
+        let workspaceID = try XCTUnwrap(first.workspaceID)
+        let order = rows.map(\.identity)
+        actions.recordRender(workspaceID: workspaceID, renderedSelectionOrder: order)
+        XCTAssertTrue(try actions.isCurrentArchivedSessionID(XCTUnwrap(first.sessionID), for: first))
+        XCTAssertFalse(try actions.isCurrentArchivedSessionID(XCTUnwrap(second.sessionID), for: first))
+
+        sidebar.selectAll(renderedOrder: order, workspaceID: workspaceID)
+        XCTAssertEqual(sidebar.selectionState.selectedIdentities, Set(order))
+        let cell = AppKitSidebarArchivedRowCellView()
+        cell.configure(
+            rowID: .archivedRow(second.stashedID), width: 280, renderKey: .archivedRow(model: second),
+            content: .archivedRow(model: second, fontPreset: .normal, actions: actions)
+        )
+        XCTAssertTrue(cell.accessibilityPerformPress())
+        XCTAssertEqual(sidebar.selectionState.selectedIdentities, [second.identity])
+        cell.resetForReuse()
+        XCTAssertFalse(cell.accessibilityPerformPress())
+        XCTAssertEqual(sidebar.selectionState.selectedIdentities, [second.identity])
+    }
+
+    func testPendingMessageCellStopsProgressAndReplacesItsAccessibleTextOnReuse() throws {
+        let cell = AppKitSidebarMessageCellView()
+        cell.configure(
+            rowID: .ownerPending, width: 256, renderKey: .ownerPending(.normal),
+            content: .message(
+                title: "Restoring", showsProgress: true, leadingInset: 12, trailingPadding: 12,
+                verticalPadding: 4, fontPreset: .normal
+            )
+        )
+        let spinner = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSProgressIndicator }.first)
+        XCTAssertFalse(spinner.isHidden)
+        XCTAssertEqual(cell.accessibilityLabel(), "Restoring")
+        cell.resetForReuse()
+        XCTAssertTrue(spinner.isHidden)
+        cell.configure(
+            rowID: .emptyTabState, width: 256, renderKey: .emptyTabState(title: "No matches", fontPreset: .normal),
+            content: .message(
+                title: "No matches", showsProgress: false, leadingInset: 12, trailingPadding: 12,
+                verticalPadding: 4, fontPreset: .normal
+            )
+        )
+        XCTAssertEqual(cell.accessibilityLabel(), "No matches")
+        XCTAssertTrue(spinner.isHidden)
+        XCTAssertFalse(containsNSHostingView(in: cell))
+    }
+
+    private func containsNSHostingView(in view: NSView) -> Bool {
+        if String(describing: type(of: view)).contains("NSHosting") {
+            return true
+        }
+        return view.subviews.contains { containsNSHostingView(in: $0) }
+    }
+
     private func findAppKitSidebarScrollView(in view: NSView) -> AppKitSidebarScrollView? {
         if let match = view as? AppKitSidebarScrollView {
             return match

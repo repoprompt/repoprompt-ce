@@ -1225,43 +1225,28 @@ struct AgentModeSessionsListView: View, Equatable {
         case .ownerPending:
             return AppKitSidebarCellBuildResult(
                 renderKey: .ownerPending(fontPreset),
-                view: {
-                    AnyView(
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Restoring conversations\u{2026}")
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, listMessageTextInset)
-                        .padding(.trailing, listMessageTrailingPadding)
-                        .padding(.vertical, 6)
-                        .accessibilityElement(children: .combine)
-                        .environment(\.repoPromptFontScalePreset, fontPreset)
-                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
-                    )
-                },
+                content: .message(
+                    title: "Restoring conversations\u{2026}",
+                    showsProgress: true,
+                    leadingInset: listMessageTextInset,
+                    trailingPadding: listMessageTrailingPadding,
+                    verticalPadding: 6,
+                    fontPreset: fontPreset
+                ),
                 activeAppearance: nil
             )
 
         case let .emptyTabState(title):
             return AppKitSidebarCellBuildResult(
                 renderKey: .emptyTabState(title: title, fontPreset: fontPreset),
-                view: {
-                    AnyView(
-                        Text(title)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, listMessageTextInset)
-                            .padding(.trailing, listMessageTrailingPadding)
-                            .padding(.vertical, 8)
-                            .environment(\.repoPromptFontScalePreset, fontPreset)
-                            .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
-                    )
-                },
+                content: .message(
+                    title: title,
+                    showsProgress: false,
+                    leadingInset: listMessageTextInset,
+                    trailingPadding: listMessageTrailingPadding,
+                    verticalPadding: 8,
+                    fontPreset: fontPreset
+                ),
                 activeAppearance: nil
             )
 
@@ -1323,16 +1308,11 @@ struct AgentModeSessionsListView: View, Equatable {
                     isFirst: item.isFirstHeader,
                     fontPreset: fontPreset
                 ),
-                view: {
-                    AnyView(
-                        AgentSidebarDateSectionHeader(
-                            title: item.headerTitle,
-                            isFirst: item.isFirstHeader
-                        )
-                        .environment(\.repoPromptFontScalePreset, fontPreset)
-                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
-                    )
-                },
+                content: .dateHeader(
+                    title: item.headerTitle,
+                    isFirst: item.isFirstHeader,
+                    fontPreset: fontPreset
+                ),
                 activeAppearance: nil
             )
 
@@ -1427,13 +1407,11 @@ struct AgentModeSessionsListView: View, Equatable {
                     isFirst: isFirst,
                     fontPreset: fontPreset
                 ),
-                view: {
-                    AnyView(
-                        AgentSidebarDateSectionHeader(title: title, isFirst: isFirst)
-                            .environment(\.repoPromptFontScalePreset, fontPreset)
-                            .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
-                    )
-                },
+                content: .dateHeader(
+                    title: title,
+                    isFirst: isFirst,
+                    fontPreset: fontPreset
+                ),
                 activeAppearance: nil
             )
 
@@ -1447,18 +1425,11 @@ struct AgentModeSessionsListView: View, Equatable {
             )
             return AppKitSidebarCellBuildResult(
                 renderKey: .archivedRow(model: model),
-                view: {
-                    AnyView(
-                        AgentSidebarArchivedRow(
-                            stashed: item.row.stashed,
-                            model: model,
-                            actions: rowActions
-                        )
-                        .equatable()
-                        .environment(\.repoPromptFontScalePreset, fontPreset)
-                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
-                    )
-                },
+                content: .archivedRow(
+                    model: model,
+                    fontPreset: fontPreset,
+                    actions: rowActions
+                ),
                 activeAppearance: nil
             )
         }
@@ -1796,53 +1767,6 @@ struct AgentModeSessionsListView: View, Equatable {
     #endif
 }
 
-/// Date-bucket section header used by the Agent Mode sidebar (`Today` /
-/// `Yesterday` / `Previous`).
-///
-/// Visual language:
-/// - Title-case label at 11pt `.medium` / `.secondary` so the separator reads
-///   as structural navigation rather than a bold heading — it stays
-///   subordinate to the top-level "Archived Sessions" label (12pt semibold)
-///   and to active row titles (13pt regular/semibold).
-/// - No hairline divider: groups are broken by whitespace alone to stay out
-///   of the way of the rounded pill row backgrounds that dominate the list.
-/// - `isFirst` collapses the top padding on the leading header so the search
-///   box / "Archived Sessions" affordance above doesn't produce a double gap,
-///   while subsequent headers get a deliberate breathing-room break.
-private struct AgentSidebarDateSectionHeader: View {
-    let title: String
-    var isFirst: Bool = false
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
-
-    private var metrics: AgentSidebarMetrics {
-        AgentSidebarMetrics(preset: fontPreset)
-    }
-
-    private var topPadding: CGFloat {
-        isFirst ? metrics.firstSectionHeaderTopPadding : fontPreset.scaledClamped(14, max: 20)
-    }
-
-    private var bottomPadding: CGFloat {
-        fontPreset.scaledClamped(4, max: 6)
-    }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            Text(title)
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .textCase(nil)
-            Spacer(minLength: 0)
-        }
-        .padding(.leading, metrics.rowTextInset)
-        .padding(.trailing, metrics.rowHorizontalPadding)
-        .padding(.top, topPadding)
-        .padding(.bottom, bottomPadding)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityAddTraits(.isHeader)
-    }
-}
-
 /// Clock for sidebar date headers. Tests substitute it to cross midnight deterministically.
 @MainActor
 enum AgentSidebarDayClock {
@@ -1879,10 +1803,8 @@ extension AgentStashedSessionRowMetrics {
         rowCornerRadius = fontPreset.scaledClamped(16, max: 20)
         rowSpacing = fontPreset.scaledClamped(8, max: 11)
         titlePinSpacing = fontPreset.scaledClamped(6, max: 8)
-        titleVStackSpacing = fontPreset.scaledClamped(2, max: 3)
         leadingIconSize = fontPreset.scaledClamped(12, max: 15)
         leadingIconSlotWidth = AgentSidebarMetrics.statusPlateSize
         pinIconSize = fontPreset.scaledClamped(10, max: 13)
-        titleFont = fontPreset.swiftUIFont(sizeAtNormal: 13)
     }
 }
