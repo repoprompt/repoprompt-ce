@@ -226,8 +226,30 @@ package struct CodeMapPipelineIdentity: Hashable {
         }
     }
 
+    package var canonicalByteCount: Int {
+        var total = Self.domain.utf8.count
+            + 4 + languageID.rawValue.utf8.count
+            + 4 + decoderPolicy.canonicalID.utf8.count
+            + 4 + grammarRevision.utf8.count
+            + 4 // treeSitterABIVersion
+            + codeMapQuerySHA256.bytes.count
+            + 12 // extractorVersion
+            + 12 // generatorVersion
+            + 4 // artifactSchemaVersion
+            + 4 // oversizeParsePolicyVersion
+            + 4 // limits.count
+            + 4 // flags.count
+        for limit in limits {
+            total += 4 + limit.name.utf8.count + 8
+        }
+        for flag in flags {
+            total += 4 + flag.name.utf8.count + 1
+        }
+        return total
+    }
+
     package var canonicalBytes: Data {
-        var writer = CodeMapCanonicalWriter()
+        var writer = CodeMapCanonicalWriter(capacity: canonicalByteCount)
         writer.appendDomain(Self.domain)
         writer.appendString(languageID.rawValue)
         writer.appendString(decoderPolicy.canonicalID)
@@ -392,10 +414,18 @@ package struct CodeMapArtifactKey: Hashable {
         }
     }
 
+    package var canonicalByteCount: Int {
+        Self.domain.utf8.count
+            + rawSHA256.bytes.count
+            + 8 // rawByteCount
+            + 4 // UInt32(pipelineBytes.count)
+            + pipelineIdentity.canonicalByteCount
+    }
+
     package var canonicalBytes: Data {
         let pipelineBytes = pipelineIdentity.canonicalBytes
         precondition(pipelineBytes.count <= Int(UInt32.max))
-        var writer = CodeMapCanonicalWriter()
+        var writer = CodeMapCanonicalWriter(capacity: canonicalByteCount)
         writer.appendDomain(Self.domain)
         writer.append(rawSHA256.bytes)
         writer.append(rawByteCount)
@@ -450,7 +480,11 @@ private extension CodeMapSourceDecoderPolicy {
 }
 
 private struct CodeMapCanonicalWriter {
-    private(set) var data = Data()
+    private(set) var data: Data
+
+    init(capacity: Int = 0) {
+        data = Data(capacity: capacity)
+    }
 
     mutating func appendDomain(_ value: String) {
         data.append(contentsOf: value.utf8)

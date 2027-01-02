@@ -1185,62 +1185,80 @@ private struct CodeMapRootManifestWriter {
 }
 
 private struct CodeMapRootManifestReader {
-    let data: Data
+    private let bytes: [UInt8]
     private(set) var offset = 0
 
+    init(data: Data) {
+        bytes = [UInt8](data)
+    }
+
     var isAtEnd: Bool {
-        offset == data.count
+        offset == bytes.count
     }
 
     var remainingByteCount: Int {
-        data.count - offset
+        bytes.count - offset
     }
 
     mutating func readUInt8() throws -> UInt8 {
-        guard offset < data.count else { throw CodeMapRootManifestModelError.corruptRecord }
-        defer { offset += 1 }
-        return data[data.startIndex + offset]
-    }
-
-    mutating func readUInt32() throws -> UInt32 {
-        guard data.count - offset >= 4 else { throw CodeMapRootManifestModelError.corruptRecord }
-        let base = data.startIndex + offset
-        let b0 = UInt32(data[base])
-        let b1 = UInt32(data[base + 1])
-        let b2 = UInt32(data[base + 2])
-        let b3 = UInt32(data[base + 3])
-        offset += 4
-        return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-    }
-
-    mutating func readUInt64() throws -> UInt64 {
-        guard data.count - offset >= 8 else { throw CodeMapRootManifestModelError.corruptRecord }
-        let base = data.startIndex + offset
-        var value: UInt64 = 0
-        for i in 0 ..< 8 {
-            value = (value << 8) | UInt64(data[base + i])
-        }
-        offset += 8
+        guard offset < bytes.count else { throw CodeMapRootManifestModelError.corruptRecord }
+        let value = bytes[offset]
+        offset += 1
         return value
     }
 
+    mutating func readUInt32() throws -> UInt32 {
+        guard bytes.count - offset >= 4 else { throw CodeMapRootManifestModelError.corruptRecord }
+        let idx = offset
+        let value = (UInt32(bytes[idx]) << 24)
+            | (UInt32(bytes[idx + 1]) << 16)
+            | (UInt32(bytes[idx + 2]) << 8)
+            | UInt32(bytes[idx + 3])
+        offset = idx + 4
+        return value
+    }
+
+    mutating func readUInt64() throws -> UInt64 {
+        guard bytes.count - offset >= 8 else { throw CodeMapRootManifestModelError.corruptRecord }
+        let idx = offset
+        let high = (UInt64(bytes[idx]) << 56)
+            | (UInt64(bytes[idx + 1]) << 48)
+            | (UInt64(bytes[idx + 2]) << 40)
+            | (UInt64(bytes[idx + 3]) << 32)
+        let low = (UInt64(bytes[idx + 4]) << 24)
+            | (UInt64(bytes[idx + 5]) << 16)
+            | (UInt64(bytes[idx + 6]) << 8)
+            | UInt64(bytes[idx + 7])
+        offset = idx + 8
+        return high | low
+    }
+
     mutating func readData(count: Int) throws -> Data {
-        guard count >= 0, count <= data.count - offset else {
+        guard count >= 0, count <= bytes.count - offset else {
             throw CodeMapRootManifestModelError.corruptRecord
         }
-        let base = data.startIndex + offset
-        offset += count
-        return data.subdata(in: base ..< base + count)
+        let start = offset
+        offset = start + count
+        return bytes.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return Data() }
+            return Data(bytes: base.advanced(by: start), count: count)
+        }
     }
 
     mutating func consumeMatchingBytes(_ expected: Data) throws -> Bool {
         let count = expected.count
-        guard count <= data.count - offset else {
+        guard count <= bytes.count - offset else {
             throw CodeMapRootManifestModelError.corruptRecord
         }
-        let base = data.startIndex + offset
-        offset += count
-        return data[base ..< base + count].elementsEqual(expected)
+        let start = offset
+        offset = start + count
+        return expected.withUnsafeBytes { expectedRaw in
+            let expectedBytes = expectedRaw.bindMemory(to: UInt8.self)
+            for idx in 0 ..< count where bytes[start + idx] != expectedBytes[idx] {
+                return false
+            }
+            return true
+        }
     }
 
     mutating func readLengthPrefixedData(maximumByteCount: Int) throws -> Data {
@@ -1257,16 +1275,33 @@ private struct CodeMapRootManifestReader {
             throw CodeMapRootManifestModelError.inputTooLarge
         }
         let count = Int(rawCount)
-        guard count <= data.count - offset else {
+        guard count <= bytes.count - offset else {
             throw CodeMapRootManifestModelError.corruptRecord
         }
-        let base = data.startIndex + offset
-        offset += count
+        let start = offset
+        offset = start + count
         if count == 0 {
             guard allowEmpty else { throw CodeMapRootManifestModelError.corruptRecord }
             return ""
         }
-        guard let value = String(bytes: data[base ..< base + count], encoding: .utf8) else {
+        let end = start + count
+        var isASCII = true
+        for idx in start ..< end where bytes[idx] >= 0x80 {
+            isASCII = false
+            break
+        }
+        if isASCII {
+            return bytes.withUnsafeBufferPointer { buffer in
+                String(
+                    decoding: UnsafeBufferPointer(
+                        start: buffer.baseAddress?.advanced(by: start),
+                        count: count
+                    ),
+                    as: UTF8.self
+                )
+            }
+        }
+        guard let value = String(bytes: bytes[start ..< end], encoding: .utf8) else {
             throw CodeMapRootManifestModelError.corruptRecord
         }
         return value

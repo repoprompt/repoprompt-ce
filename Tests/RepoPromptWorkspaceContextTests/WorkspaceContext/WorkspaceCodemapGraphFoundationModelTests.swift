@@ -408,6 +408,90 @@ final class WorkspaceCodemapGraphFoundationModelTests: XCTestCase {
         XCTAssertEqual(graphOnly.renderTokenCount, 0)
     }
 
+    func testGraphIndexByteAccountingMatchesCanonicalBytesAndIncrementalSums() throws {
+        let rootEpoch = makeRootEpoch(seed: 10)
+        let pipeline = try makePipeline()
+        let contributedIdentity = try makeIdentity(
+            rootEpoch: rootEpoch,
+            fileID: uuid("00000000-0000-0000-0000-000000000051"),
+            path: "Sources/Contributed.swift"
+        )
+        let emptyIdentity = try makeIdentity(
+            rootEpoch: rootEpoch,
+            fileID: uuid("00000000-0000-0000-0000-000000000052"),
+            path: "Sources/Empty.swift"
+        )
+        let terminalIdentity = try makeIdentity(
+            rootEpoch: rootEpoch,
+            fileID: uuid("00000000-0000-0000-0000-000000000053"),
+            path: "Sources/Terminal.swift"
+        )
+
+        let contributedArtifactKey = makeArtifactKey(pipeline: pipeline, seed: 11)
+        let emptyArtifactKey = makeArtifactKey(pipeline: pipeline, seed: 12)
+        let contributed = WorkspaceCodemapGraphIndexEntry(
+            identity: contributedIdentity,
+            requestGeneration: 1,
+            pathGeneration: 1,
+            pipelineIdentity: pipeline,
+            outcome: .contributed(CodeMapSelectionGraphContribution(
+                artifactKey: contributedArtifactKey,
+                definitions: ["Alpha", "Beta"],
+                references: ["Gamma"]
+            ))
+        )
+        let empty = WorkspaceCodemapGraphIndexEntry(
+            identity: emptyIdentity,
+            requestGeneration: 2,
+            pathGeneration: 2,
+            pipelineIdentity: pipeline,
+            outcome: .empty(CodeMapSelectionGraphContribution(
+                artifactKey: emptyArtifactKey,
+                definitions: [],
+                references: []
+            ))
+        )
+        let terminal = WorkspaceCodemapGraphIndexEntry(
+            identity: terminalIdentity,
+            requestGeneration: 3,
+            pathGeneration: 3,
+            pipelineIdentity: pipeline,
+            outcome: .terminalArtifact(.parseFailed)
+        )
+
+        let entries = [contributed, empty, terminal]
+        let total = try WorkspaceCodemapGraphIndexByteAccounting.normalizedByteCount(entries: entries).get()
+
+        var incremental = WorkspaceCodemapGraphIndexByteAccounting.headerByteCount
+        for entry in entries {
+            let entryBytes = try WorkspaceCodemapGraphIndexByteAccounting.entryByteCount(entry).get()
+            incremental = try WorkspaceCodemapGraphIndexByteAccounting.adding(incremental, entryBytes).get()
+        }
+        XCTAssertEqual(total, incremental)
+
+        // Verify parity against materialized canonicalBytes.count for the contributed entry.
+        let expectedContributedBytes = UInt64(
+            160
+                + contributedIdentity.standardizedRootPath.utf8.count
+                + contributedIdentity.standardizedRelativePath.utf8.count
+                + contributedIdentity.standardizedFullPath.utf8.count
+                + pipeline.canonicalBytes.count
+                + contributedArtifactKey.canonicalBytes.count
+                + CodeMapSHA256Digest.byteCount
+                + 16 + "Alpha".utf8.count
+                + 16 + "Beta".utf8.count
+                + 16 + "Gamma".utf8.count
+        )
+        XCTAssertEqual(
+            try WorkspaceCodemapGraphIndexByteAccounting.entryByteCount(contributed).get(),
+            expectedContributedBytes
+        )
+        XCTAssertEqual(
+            WorkspaceCodemapGraphIndexByteAccounting.adding(UInt64.max, 1),
+            .failure(.overflow(.stagedGraphBytes))
+        )
+    }
+
     private func makeRootEpoch(seed: UInt8) -> WorkspaceCodemapRootEpoch {
         WorkspaceCodemapRootEpoch(
             rootID: UUID(uuid: (seed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)),
