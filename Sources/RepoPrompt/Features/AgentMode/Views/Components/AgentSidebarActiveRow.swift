@@ -90,7 +90,8 @@ final class AgentSidebarActiveRowActions {
     /// Latest root tab IDs grouped by section; context-menu & drag reorder read from here.
     private(set) var renderedRootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:]
     private var trackedWorkspaceID: UUID?
-    /// Tracks only rows currently materialized by the lazy list so oversight-fact lookups and
+    private var archivedTabsForHeader: [StashedTab] = []
+    /// Tracks only rows currently mounted in the viewport so oversight-fact lookups and
     /// session-link notification filtering stay O(visible) instead of O(all sessions).
     private var trackedMaterializedRows: [
         AgentSidebarActiveOccurrenceID: (session: AgentModeViewModel.SidebarSession, facts: AgentSidebarRowOversightFacts)
@@ -106,8 +107,10 @@ final class AgentSidebarActiveRowActions {
     func recordRender(
         workspaceID: UUID?,
         renderedSelectionOrder: [AgentSidebarSelectionIdentity],
-        rootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:]
+        rootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:],
+        archivedTabsForHeader: [StashedTab] = []
     ) {
+        self.archivedTabsForHeader = archivedTabsForHeader
         self.renderedSelectionOrder = renderedSelectionOrder
         renderedRootTabIDsBySection = rootTabIDsBySection
         if trackedWorkspaceID != workspaceID {
@@ -116,23 +119,56 @@ final class AgentSidebarActiveRowActions {
         }
     }
 
+    struct ArchiveClearRequest: Identifiable {
+        let id = UUID()
+        let workspaceID: UUID
+        let targets: Set<PromptViewModel.ArchivedTabMutationTarget>
+    }
+
+    /// Only capture or validate the target set during confirmation. Archive membership
+    /// can change without changing the count shown by a reused header.
+    private var archivedTargets: Set<PromptViewModel.ArchivedTabMutationTarget> {
+        Set(archivedTabsForHeader.map { .init(stashedTabID: $0.id, tabID: $0.tab.id) })
+    }
+
+    func archiveClearRequest() -> ArchiveClearRequest? {
+        guard let workspaceID = trackedWorkspaceID, !archivedTabsForHeader.isEmpty else { return nil }
+        return ArchiveClearRequest(workspaceID: workspaceID, targets: archivedTargets)
+    }
+
+    func isCurrent(_ request: ArchiveClearRequest) -> Bool {
+        request.workspaceID == trackedWorkspaceID && request.targets == archivedTargets
+    }
+
+    /// Resolve the destination when the drop happens. A reused host can outlive
+    /// multiple reorders without any change to the target row's render key.
+    func dropPosition(
+        in section: AgentSidebarSectionID,
+        moving tabID: UUID,
+        relativeTo target: UUID?,
+        edge: AgentSidebarDropEdge
+    ) -> (remaining: [UUID], index: Int)? {
+        guard let roots = renderedRootTabIDsBySection[section] else { return nil }
+        let remaining = roots.filter { $0 != tabID }
+        guard let target else { return (remaining, 0) }
+        guard let index = remaining.firstIndex(of: target) else { return nil }
+        return (remaining, edge == .after ? index + 1 : index)
+    }
+
     /// Resolves oversight facts for a materialized row and records them for notification filtering.
     func resolveAndRecordOversightFacts(
         for session: AgentModeViewModel.SidebarSession,
         occurrenceID: AgentSidebarActiveOccurrenceID
     ) -> AgentSidebarRowOversightFacts {
         let facts = oversightFacts(for: session)
-        // Lazy stacks can prefetch views without ever sending a matching disappearance.
-        // Only onAppear registers an occurrence. Keep its facts current while mounted.
+        // Only appearance registers a new occurrence. Keep its facts current while mounted.
         if trackedMaterializedRows[occurrenceID] != nil {
             trackedMaterializedRows[occurrenceID] = (session: session, facts: facts)
         }
         return facts
     }
 
-    /// Re-registers a row when it appears (for example if `LazyVStack` reused an offscreen cached
-    /// view without re-evaluating its `ForEach` closure). Returns `true` if live oversight facts
-    /// drifted while the row was offscreen.
+    /// Register mounted rows and report any drift between building a row and displaying it.
     func recordRowAppeared(
         occurrenceID: AgentSidebarActiveOccurrenceID,
         session: AgentModeViewModel.SidebarSession,
@@ -416,7 +452,7 @@ private struct AgentSidebarPreparationTaskID: Hashable {
 /// `AgentSessionRow` carries many action closures, which SwiftUI cannot compare, so without this
 /// wrapper every list re-render re-evaluated every row body: a session switch with hundreds of
 /// pinned rows rebuilt hundreds of rows instead of the two whose selection changed (#1373).
-/// Row identity (and therefore in-flight taps) still comes from `AgentSidebarKeyedRowList`.
+/// The AppKit sidebar keeps each mounted occurrence's host stable during a press.
 struct AgentSidebarActiveRow: View, Equatable {
     let model: AgentSidebarActiveRowModel
     let actions: AgentSidebarActiveRowActions

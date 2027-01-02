@@ -468,6 +468,27 @@ class CatalogTests(unittest.TestCase):
             if line.startswith('    name:') and line != '    name: Test Root Shard (No Build) (${{ matrix.shard }})':
                 self.assertNotIn('${{', line)
 
+    def test_only_pull_requests_scope_style_to_the_admission_range(self) -> None:
+        ci = (SCRIPT_DIR.parent / '.github/workflows/ci.yml').read_text()
+        step = ci.split('id: run-swift-style-lint\n', 1)[1].split('      - name:', 1)[0]
+        command = step.split('run: |\n', 1)[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'Scripts').mkdir()
+            for name in ('make', 'Scripts/swift_style.sh'):
+                program = root / name
+                program.write_text('#!/bin/sh\necho "$*"\n')
+                program.chmod(0o755)
+            # All three events have nonempty ranges, including coalesced pushes.
+            for event in ('pull_request', 'push', 'merge_group'):
+                with self.subTest(event=event):
+                    result = subprocess.check_output(
+                        ['/bin/bash', '-ec', command], cwd=root, text=True,
+                        env={'GITHUB_EVENT_NAME': event, 'ADMISSION_RANGE': 'old..new', 'PATH': directory},
+                    )
+                    expected = 'lint --changed-range old..new' if event == 'pull_request' else 'lint'
+                    self.assertEqual(result.strip(), expected)
+
     def test_partial_reruns_select_successful_producer_outputs_after_prerequisite_report(self) -> None:
         root = SCRIPT_DIR.parent / '.github/workflows'
         ci = (root / 'ci.yml').read_text()

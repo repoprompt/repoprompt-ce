@@ -449,7 +449,7 @@ struct AgentModeSessionsListView: View, Equatable {
         isSearchingSessions || !sidebarUI.snapshot.collapsedSections.contains(.archived)
     }
 
-    @State private var showingClearArchivedConfirmation = false
+    @State private var pendingArchiveClear: AgentSidebarActiveRowActions.ArchiveClearRequest?
     @State private var showingBulkDeleteConfirmation = false
     @State private var sessionLinkProjectionRevision: UInt64 = 0
     @State private var rowActions = AgentSidebarActiveRowActions()
@@ -698,8 +698,7 @@ struct AgentModeSessionsListView: View, Equatable {
         _ item: AgentSidebarRenderedActiveRow,
         projection: AgentModeViewModel.SidebarListProjection,
         sidebarSnapshot: AgentSessionSidebarSnapshot,
-        allowsDirectMutations: Bool,
-        rootTabIDsBySection: [AgentSidebarSectionID: [UUID]]
+        allowsDirectMutations: Bool
     ) -> AnyView? {
         guard item.showsHeader, let sectionID = item.sectionID else { return nil }
         let isSearching = !sidebarSnapshot.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -757,8 +756,7 @@ struct AgentModeSessionsListView: View, Equatable {
                         of: [AgentSidebarDragCoordinator.dragType],
                         delegate: makeSectionHeaderDropDelegate(
                             targetSection: sectionID,
-                            projection: projection,
-                            rootTabIDsBySection: rootTabIDsBySection
+                            projection: projection
                         )
                     )
             )
@@ -770,8 +768,7 @@ struct AgentModeSessionsListView: View, Equatable {
                         of: [AgentSidebarDragCoordinator.dragType],
                         delegate: makeSectionHeaderDropDelegate(
                             targetSection: sectionID,
-                            projection: projection,
-                            rootTabIDsBySection: rootTabIDsBySection
+                            projection: projection
                         )
                     )
             )
@@ -781,8 +778,7 @@ struct AgentModeSessionsListView: View, Equatable {
 
     private func makeSectionHeaderDropDelegate(
         targetSection: AgentSidebarSectionID,
-        projection: AgentModeViewModel.SidebarListProjection,
-        rootTabIDsBySection: [AgentSidebarSectionID: [UUID]]
+        projection: AgentModeViewModel.SidebarListProjection
     ) -> AgentSidebarSectionHeaderDropDelegate {
         AgentSidebarSectionHeaderDropDelegate(
             targetSection: targetSection,
@@ -794,43 +790,10 @@ struct AgentModeSessionsListView: View, Equatable {
                           workspaceID: workspaceID, tabID: draggedTabID, expectedSessionID: dragCoordinator.sessionID,
                           prompt: promptManager, sourceSection: source
                       ) else { return false }
-                switch destination {
-                case .pinned:
-                    var ordered = (rootTabIDsBySection[.pinned] ?? []).filter { $0 != draggedTabID }
-                    ordered.insert(draggedTabID, at: 0)
-                    return AgentSidebarTabOrganizationService.reorderPinnedSession(
-                        tabID: draggedTabID,
-                        orderedPinnedTabIDs: ordered,
-                        workspaceID: workspaceID,
-                        agentModeVM: agentModeVM,
-                        promptManager: promptManager
-                    )
-                case let .group(groupName):
-                    let existing = rootTabIDsBySection[.group(groupName)] ?? []
-                    return AgentSidebarTabOrganizationService.moveSessionToGroup(
-                        tabID: draggedTabID,
-                        groupName: groupName,
-                        insertIndex: 0,
-                        orderedGroupTabIDs: existing,
-                        unpinIfUngrouped: false,
-                        workspaceID: workspaceID,
-                        agentModeVM: agentModeVM,
-                        promptManager: promptManager
-                    )
-                case .dateBucket, .allSessions:
-                    return AgentSidebarTabOrganizationService.moveSessionToGroup(
-                        tabID: draggedTabID,
-                        groupName: nil,
-                        insertIndex: nil,
-                        orderedGroupTabIDs: nil,
-                        unpinIfUngrouped: true,
-                        workspaceID: workspaceID,
-                        agentModeVM: agentModeVM,
-                        promptManager: promptManager
-                    )
-                case .overseers, .overseenElsewhere, .archived:
-                    return false
-                }
+                return performSessionDrop(
+                    tabID: draggedTabID, workspaceID: workspaceID, destination: destination,
+                    relativeTo: nil, edge: .onto
+                )
             },
             onPerformGroupDrop: { draggedGroup, targetGroup, edge in
                 let groups = projection.availableSectionIDs.compactMap(\.groupName)
@@ -854,8 +817,7 @@ struct AgentModeSessionsListView: View, Equatable {
         targetTabID: UUID,
         targetSessionID: UUID?,
         targetSection: AgentSidebarSectionID,
-        projection: AgentModeViewModel.SidebarListProjection,
-        rootTabIDsBySection: [AgentSidebarSectionID: [UUID]]
+        workspaceID: UUID?
     ) -> AgentSidebarRowDropDelegate {
         AgentSidebarRowDropDelegate(
             targetTabID: targetTabID,
@@ -863,7 +825,7 @@ struct AgentModeSessionsListView: View, Equatable {
             coordinator: dragCoordinator,
             rowMidY: fontPreset.scaledClamped(16, max: 20),
             onPerformSessionDrop: { draggedTabID, source, dropTargetTabID, destination, edge in
-                guard let workspaceID = projection.workspaceID, dragCoordinator.workspaceID == workspaceID,
+                guard let workspaceID, dragCoordinator.workspaceID == workspaceID,
                       agentModeVM.canPerformDirectSidebarCommand(
                           workspaceID: workspaceID, tabID: draggedTabID, expectedSessionID: dragCoordinator.sessionID,
                           prompt: promptManager, sourceSection: source
@@ -872,54 +834,67 @@ struct AgentModeSessionsListView: View, Equatable {
                           workspaceID: workspaceID, tabID: dropTargetTabID, expectedSessionID: targetSessionID,
                           prompt: promptManager, sourceSection: destination
                       ) else { return false }
-                switch destination {
-                case .pinned:
-                    var ordered = (rootTabIDsBySection[.pinned] ?? []).filter { $0 != draggedTabID }
-                    guard let targetIndex = ordered.firstIndex(of: dropTargetTabID) else { return false }
-                    let insertIndex = edge == .after ? min(ordered.count, targetIndex + 1) : targetIndex
-                    ordered.insert(draggedTabID, at: max(0, min(insertIndex, ordered.count)))
-                    return AgentSidebarTabOrganizationService.reorderPinnedSession(
-                        tabID: draggedTabID,
-                        orderedPinnedTabIDs: ordered,
-                        workspaceID: workspaceID,
-                        agentModeVM: agentModeVM,
-                        promptManager: promptManager
-                    )
-                case let .group(groupName):
-                    let existing = (rootTabIDsBySection[.group(groupName)] ?? []).filter { $0 != draggedTabID }
-                    guard let targetIndex = existing.firstIndex(of: dropTargetTabID) else { return false }
-                    let insertIndex = edge == .after ? min(existing.count, targetIndex + 1) : targetIndex
-                    return AgentSidebarTabOrganizationService.moveSessionToGroup(
-                        tabID: draggedTabID,
-                        groupName: groupName,
-                        insertIndex: insertIndex,
-                        orderedGroupTabIDs: existing,
-                        unpinIfUngrouped: false,
-                        workspaceID: workspaceID,
-                        agentModeVM: agentModeVM,
-                        promptManager: promptManager
-                    )
-                case .dateBucket, .allSessions:
-                    return AgentSidebarTabOrganizationService.moveSessionToGroup(
-                        tabID: draggedTabID,
-                        groupName: nil,
-                        insertIndex: nil,
-                        orderedGroupTabIDs: nil,
-                        unpinIfUngrouped: true,
-                        workspaceID: workspaceID,
-                        agentModeVM: agentModeVM,
-                        promptManager: promptManager
-                    )
-                case .overseers, .overseenElsewhere, .archived:
-                    return false
-                }
+                return performSessionDrop(
+                    tabID: draggedTabID, workspaceID: workspaceID, destination: destination,
+                    relativeTo: dropTargetTabID, edge: edge
+                )
             }
         )
+    }
+
+    private func performSessionDrop(
+        tabID: UUID,
+        workspaceID: UUID,
+        destination: AgentSidebarSectionID,
+        relativeTo target: UUID?,
+        edge: AgentSidebarDropEdge
+    ) -> Bool {
+        switch destination {
+        case .pinned, .group:
+            guard let position = rowActions.dropPosition(
+                in: destination, moving: tabID, relativeTo: target, edge: edge
+            ) else { return false }
+            if destination == .pinned {
+                var ordered = position.remaining
+                ordered.insert(tabID, at: position.index)
+                return AgentSidebarTabOrganizationService.reorderPinnedSession(
+                    tabID: tabID,
+                    orderedPinnedTabIDs: ordered,
+                    workspaceID: workspaceID,
+                    agentModeVM: agentModeVM,
+                    promptManager: promptManager
+                )
+            }
+            return AgentSidebarTabOrganizationService.moveSessionToGroup(
+                tabID: tabID,
+                groupName: destination.groupName,
+                insertIndex: position.index,
+                orderedGroupTabIDs: position.remaining,
+                unpinIfUngrouped: false,
+                workspaceID: workspaceID,
+                agentModeVM: agentModeVM,
+                promptManager: promptManager
+            )
+        case .dateBucket, .allSessions:
+            return AgentSidebarTabOrganizationService.moveSessionToGroup(
+                tabID: tabID,
+                groupName: nil,
+                insertIndex: nil,
+                orderedGroupTabIDs: nil,
+                unpinIfUngrouped: true,
+                workspaceID: workspaceID,
+                agentModeVM: agentModeVM,
+                promptManager: promptManager
+            )
+        case .overseers, .overseenElsewhere, .archived:
+            return false
+        }
     }
 
     @AppStorage(SettingKeys.agentModeShowComposeTabsWithoutAgentSessions)
     private var showComposeTabsWithoutAgentSessions = false
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
+    @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
 
     private var listRowSpacing: CGFloat {
         fontPreset.scaledClamped(2, max: 3)
@@ -1006,10 +981,25 @@ struct AgentModeSessionsListView: View, Equatable {
         let _ = rowActions.recordRender(
             workspaceID: snapshot.workspaceID,
             renderedSelectionOrder: snapshot.renderedSelectionOrder,
-            rootTabIDsBySection: sectionRootTabIDs
+            rootTabIDsBySection: sectionRootTabIDs,
+            archivedTabsForHeader: snapshot.archivedSessionTabsForHeader
         )
         let creatorDisplayNames = archivedSessionsExpanded ? agentModeVM.sidebarCreatorDisplayNames : [:]
         let stashedRowMetrics = AgentStashedSessionRowMetrics(fontPreset: fontPreset)
+        let isSearching = !sidebarSnapshot.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let allowsDragReorder = allowsDirectMutations && !isSearching && sidebarSnapshot.sidebarTab != .overseers
+        // Observe drag hover target and clear-archived popover state at the representable boundary
+        // so `AppKitAgentSidebarView.updateNSView` updates only the affected visible cell(s).
+        let activeDropTarget = dragCoordinator.dropTarget
+        let showingClearArchived = pendingArchiveClear != nil
+        let sidebarDescriptors = buildSidebarRowDescriptors(
+            snapshot: snapshot,
+            sidebarSnapshot: sidebarSnapshot,
+            isSearching: isSearching,
+            allowsDirectMutations: allowsDirectMutations,
+            allowsDragReorder: allowsDragReorder,
+            archivedHeaderProgressOperation: archivedHeaderProgressOperation
+        )
         VStack(spacing: 4) {
             if showsSelectionPresentation {
                 if let operation = selectionState.inFlightAction {
@@ -1032,74 +1022,42 @@ struct AgentModeSessionsListView: View, Equatable {
                     .padding(.horizontal, listHorizontalPadding)
                     .padding(.top, 4)
             }
-            ScrollView {
-                LazyVStack(spacing: listRowSpacing) {
-                    if snapshot.isOwnerPending {
-                        // Owner adoption unresolved: no outgoing rows or target headings (§5.3).
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Restoring conversations\u{2026}")
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, listMessageTextInset)
-                        .padding(.trailing, listMessageTrailingPadding)
-                        .padding(.vertical, 6)
-                        .accessibilityElement(children: .combine)
-                    }
-                    let isSearching = !sidebarSnapshot.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    if !snapshot.isOwnerPending, renderedActiveRows.isEmpty, sidebarSnapshot.sidebarTab != .all {
-                        Text(isSearching ? "No matching sessions" : sidebarSnapshot.sidebarTab.emptyTitle)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, listMessageTextInset)
-                            .padding(.trailing, listMessageTrailingPadding)
-                            .padding(.vertical, 8)
-                    }
-                    let allowsDragReorder = allowsDirectMutations && !isSearching && sidebarSnapshot.sidebarTab != .overseers
-                    AgentSidebarKeyedRowList(
-                        items: renderedActiveRows,
-                        spacing: listRowSpacing,
-                        showsHeader: \.showsHeader,
-                        headerTitle: \.headerTitle,
-                        isFirstHeader: \.isFirstHeader,
-                        customHeader: { item in
-                            unifiedSectionHeader(
-                                item,
-                                projection: snapshot,
-                                sidebarSnapshot: sidebarSnapshot,
-                                allowsDirectMutations: allowsDirectMutations,
-                                rootTabIDsBySection: sectionRootTabIDs
-                            )
-                        },
-                        showsRow: { !$0.hidesRow }
-                    ) { item in
-                        activeRowView(
-                            item: item,
-                            projection: snapshot,
-                            sidebarSnapshot: sidebarSnapshot,
-                            selectionState: selectionState,
-                            rootTabIDsBySection: sectionRootTabIDs,
-                            allowsDragReorder: allowsDragReorder
-                        )
-                    }
-
-                    if !snapshot.archivedSessionTabsForHeader.isEmpty || archivedHeaderProgressOperation != nil {
-                        archivedSessionsSectionView(
-                            projection: snapshot,
-                            selectionState: selectionState,
-                            allowsDirectMutations: allowsDirectMutations,
-                            archivedHeaderProgressOperation: archivedHeaderProgressOperation,
-                            creatorDisplayNames: creatorDisplayNames,
-                            stashedRowMetrics: stashedRowMetrics
-                        )
-                    }
+            AppKitAgentSidebarView(
+                workspaceID: snapshot.workspaceID,
+                rows: sidebarDescriptors,
+                fontPreset: fontPreset,
+                horizontalPadding: listHorizontalPadding,
+                rowSpacing: listRowSpacing,
+                buildCell: { descriptor, _ in
+                    buildSidebarCell(
+                        descriptor: descriptor,
+                        projection: snapshot,
+                        sidebarSnapshot: sidebarSnapshot,
+                        selectionState: selectionState,
+                        rootTabIDsBySection: sectionRootTabIDs,
+                        isSearching: isSearching,
+                        allowsDirectMutations: allowsDirectMutations,
+                        archivedHeaderProgressOperation: archivedHeaderProgressOperation,
+                        creatorDisplayNames: creatorDisplayNames,
+                        stashedRowMetrics: stashedRowMetrics,
+                        activeDropTarget: activeDropTarget,
+                        showingClearArchived: showingClearArchived
+                    )
+                },
+                onActiveRowAppeared: { occurrenceID, session, renderedFacts in
+                    rowActions.recordRowAppeared(
+                        occurrenceID: occurrenceID,
+                        session: session,
+                        renderedFacts: renderedFacts
+                    )
+                },
+                onActiveRowDisappeared: { occurrenceID in
+                    rowActions.recordRowDisappeared(occurrenceID: occurrenceID)
+                },
+                onAppearanceDriftDetected: {
+                    sessionLinkProjectionRevision &+= 1
                 }
-                .padding(.horizontal, listHorizontalPadding)
-            }
+            )
             .overlay(alignment: .topTrailing) {
                 if let fallbackProgressOperation {
                     ProgressView()
@@ -1140,7 +1098,7 @@ struct AgentModeSessionsListView: View, Equatable {
         }
         .onDisappear { dragCoordinator.clear() }
         .task(id: activeWorkspaceID) {
-            showingClearArchivedConfirmation = false
+            pendingArchiveClear = nil
             showingBulkDeleteConfirmation = false
             renamingGroupName = nil
             dragCoordinator.clear()
@@ -1173,7 +1131,7 @@ struct AgentModeSessionsListView: View, Equatable {
         }
         .task(id: selectionState.inFlightAction?.token) {
             guard selectionState.inFlightAction != nil else { return }
-            showingClearArchivedConfirmation = false
+            pendingArchiveClear = nil
             showingBulkDeleteConfirmation = false
         }
         .task(id: defaultCollapseSeedKeys) {
@@ -1190,38 +1148,333 @@ struct AgentModeSessionsListView: View, Equatable {
         }
     }
 
-    @ViewBuilder
-    private func activeRowView(
-        item: AgentSidebarRenderedActiveRow,
+    private func buildSidebarRowDescriptors(
+        snapshot: AgentModeViewModel.SidebarListProjection,
+        sidebarSnapshot: AgentSessionSidebarSnapshot,
+        isSearching: Bool,
+        allowsDirectMutations: Bool,
+        allowsDragReorder: Bool,
+        archivedHeaderProgressOperation: AgentSidebarBulkActionOperation?
+    ) -> [AppKitSidebarRowDescriptor] {
+        var descriptors: [AppKitSidebarRowDescriptor] = []
+        let renderedActiveRows = snapshot.renderedActiveRows
+        let archivedRows = archivedSessionsExpanded ? snapshot.renderedArchivedRows : []
+        descriptors.reserveCapacity(renderedActiveRows.count + archivedRows.count + 8)
+
+        if snapshot.isOwnerPending {
+            descriptors.append(.ownerPending)
+        }
+        if !snapshot.isOwnerPending, renderedActiveRows.isEmpty, sidebarSnapshot.sidebarTab != .all {
+            descriptors.append(.emptyTabState(title: isSearching ? "No matching sessions" : sidebarSnapshot.sidebarTab.emptyTitle))
+        }
+        for item in renderedActiveRows {
+            if item.showsHeader {
+                if let sectionID = item.sectionID {
+                    descriptors.append(.activeSectionHeader(item: item, sectionID: sectionID))
+                } else {
+                    descriptors.append(.activeDateHeader(item: item))
+                }
+            }
+            if !item.hidesRow {
+                descriptors.append(.activeRow(item: item, allowsDragReorder: allowsDragReorder))
+            }
+        }
+
+        if !snapshot.archivedSessionTabsForHeader.isEmpty || archivedHeaderProgressOperation != nil {
+            let archivedCount = archivedHeaderProgressOperation?.targetCount
+                ?? snapshot.archivedSessionTabsForHeader.count
+            descriptors.append(.archivedDividerAndHeader(
+                count: archivedCount,
+                isCollapsed: !archivedSessionsExpanded,
+                isToggleDisabled: isSearchingSessions,
+                allowsDirectMutations: allowsDirectMutations,
+                isClearing: archivedHeaderProgressOperation != nil
+            ))
+            if archivedSessionsExpanded {
+                for item in archivedRows {
+                    if item.showsHeader {
+                        descriptors.append(.archivedDateHeader(
+                            stashedID: item.row.stashed.id,
+                            title: item.headerTitle,
+                            isFirst: item.isFirstHeader
+                        ))
+                    }
+                    descriptors.append(.archivedRow(item: item))
+                }
+            }
+        }
+
+        return descriptors
+    }
+
+    private func buildSidebarCell(
+        descriptor: AppKitSidebarRowDescriptor,
         projection: AgentModeViewModel.SidebarListProjection,
         sidebarSnapshot: AgentSessionSidebarSnapshot,
         selectionState: AgentSidebarSelectionState,
         rootTabIDsBySection: [AgentSidebarSectionID: [UUID]],
-        allowsDragReorder: Bool
+        isSearching: Bool,
+        allowsDirectMutations: Bool,
+        archivedHeaderProgressOperation: AgentSidebarBulkActionOperation?,
+        creatorDisplayNames: [UUID: String],
+        stashedRowMetrics: AgentStashedSessionRowMetrics,
+        activeDropTarget: AgentSidebarDropTarget?,
+        showingClearArchived: Bool
+    ) -> AppKitSidebarCellBuildResult {
+        switch descriptor {
+        case .ownerPending:
+            return AppKitSidebarCellBuildResult(
+                renderKey: .ownerPending(fontPreset),
+                view: {
+                    AnyView(
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Restoring conversations\u{2026}")
+                                .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, listMessageTextInset)
+                        .padding(.trailing, listMessageTrailingPadding)
+                        .padding(.vertical, 6)
+                        .accessibilityElement(children: .combine)
+                        .environment(\.repoPromptFontScalePreset, fontPreset)
+                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .emptyTabState(title):
+            return AppKitSidebarCellBuildResult(
+                renderKey: .emptyTabState(title: title, fontPreset: fontPreset),
+                view: {
+                    AnyView(
+                        Text(title)
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.leading, listMessageTextInset)
+                            .padding(.trailing, listMessageTrailingPadding)
+                            .padding(.vertical, 8)
+                            .environment(\.repoPromptFontScalePreset, fontPreset)
+                            .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .activeSectionHeader(item, sectionID):
+            let dropEdge: AgentSidebarDropEdge? = if activeDropTarget?.targetID == .sectionHeader(sectionID) {
+                activeDropTarget?.edge
+            } else {
+                nil
+            }
+            let subtitleBadge: String? = if sectionID == .pinned, sidebarSnapshot.sortConfig.mode == .custom {
+                "Custom"
+            } else {
+                nil
+            }
+            let canDrop = allowsDirectMutations && !isSearching && sidebarSnapshot.sidebarTab != .overseers
+            let canDragGroup = canDrop && sectionID.groupName != nil
+            let renderKey = AppKitSidebarCellRenderKey.activeSectionHeader(
+                sectionID: sectionID,
+                title: item.headerTitle,
+                rowCount: item.sectionRowCount,
+                isCollapsed: item.isSectionCollapsed,
+                isFirst: item.isFirstHeader,
+                containsActive: item.sectionContainsActive,
+                attentionCount: item.sectionAttentionCount,
+                subtitleBadge: subtitleBadge,
+                dropEdge: dropEdge,
+                isToggleDisabled: isSearching,
+                allowsDirectMutations: allowsDirectMutations,
+                canDragGroup: canDragGroup,
+                canDrop: canDrop,
+                sortMode: sidebarSnapshot.sortConfig.mode,
+                hasManualOrder: projection.hasManualOrder,
+                availableSectionIDs: projection.availableSectionIDs,
+                collapsedSections: sidebarSnapshot.collapsedSections,
+                fontPreset: fontPreset
+            )
+            return AppKitSidebarCellBuildResult(
+                renderKey: renderKey,
+                view: {
+                    let content = unifiedSectionHeader(
+                        item,
+                        projection: projection,
+                        sidebarSnapshot: sidebarSnapshot,
+                        allowsDirectMutations: allowsDirectMutations
+                    ) ?? AnyView(EmptyView())
+                    return AnyView(
+                        content
+                            .environment(\.repoPromptFontScalePreset, fontPreset)
+                            .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .activeDateHeader(item):
+            return AppKitSidebarCellBuildResult(
+                renderKey: .activeDateHeader(
+                    title: item.headerTitle,
+                    isFirst: item.isFirstHeader,
+                    fontPreset: fontPreset
+                ),
+                view: {
+                    AnyView(
+                        AgentSidebarDateSectionHeader(
+                            title: item.headerTitle,
+                            isFirst: item.isFirstHeader
+                        )
+                        .environment(\.repoPromptFontScalePreset, fontPreset)
+                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .activeRow(item, allowsDragReorder):
+            let model = rowModel(
+                for: item,
+                projection: projection,
+                sidebarSnapshot: sidebarSnapshot,
+                selectionState: selectionState,
+                rootTabIDsBySection: rootTabIDsBySection
+            )
+            let canDragRow = allowsDragReorder && item.session.depth == 0 && item.containingSection != nil
+            let dropEdge: AgentSidebarDropEdge? = if canDragRow,
+                                                     activeDropTarget?.targetID == .row(item.session.tabID)
+            {
+                activeDropTarget?.edge
+            } else {
+                nil
+            }
+            let renderKey = AppKitSidebarCellRenderKey.activeRow(
+                model: model,
+                allowsDragReorder: canDragRow,
+                dropEdge: dropEdge,
+                fontPreset: fontPreset,
+                windowIsPresentationVisible: windowIsPresentationVisible
+            )
+            return AppKitSidebarCellBuildResult(
+                renderKey: renderKey,
+                view: {
+                    AnyView(
+                        hostedActiveRowView(
+                            item: item,
+                            model: model,
+                            workspaceID: projection.workspaceID,
+                            canDragRow: canDragRow,
+                            dropEdge: dropEdge
+                        )
+                        .environment(\.repoPromptFontScalePreset, fontPreset)
+                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: (item.id, item.session, model.oversight)
+            )
+
+        case let .archivedDividerAndHeader(count, isCollapsed, isToggleDisabled, headerAllowsDirectMutations, isClearing):
+            return AppKitSidebarCellBuildResult(
+                renderKey: .archivedDividerAndHeader(
+                    count: count,
+                    isCollapsed: isCollapsed,
+                    isToggleDisabled: isToggleDisabled,
+                    allowsDirectMutations: headerAllowsDirectMutations,
+                    isClearing: isClearing,
+                    showingClearConfirmation: showingClearArchived,
+                    fontPreset: fontPreset
+                ),
+                view: {
+                    AnyView(
+                        VStack(spacing: listRowSpacing) {
+                            Divider()
+                                .padding(.vertical, dividerVerticalPadding)
+
+                            AgentSidebarSectionHeader(
+                                title: "Archived Sessions",
+                                rowCount: count,
+                                isCollapsed: isCollapsed,
+                                isFirst: true,
+                                isToggleDisabled: isToggleDisabled,
+                                onToggle: {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        agentModeVM.toggleSidebarSectionCollapsed(.archived)
+                                    }
+                                }
+                            ) {
+                                archivedSectionTrailingControls(
+                                    allowsDirectMutations: headerAllowsDirectMutations,
+                                    archivedHeaderProgressOperation: archivedHeaderProgressOperation
+                                )
+                            }
+                            .padding(.bottom, !isCollapsed ? fontPreset.scaledClamped(4, max: 6) : 0)
+                        }
+                        .environment(\.repoPromptFontScalePreset, fontPreset)
+                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .archivedDateHeader(_, title, isFirst):
+            return AppKitSidebarCellBuildResult(
+                renderKey: .archivedDateHeader(
+                    title: title,
+                    isFirst: isFirst,
+                    fontPreset: fontPreset
+                ),
+                view: {
+                    AnyView(
+                        AgentSidebarDateSectionHeader(title: title, isFirst: isFirst)
+                            .environment(\.repoPromptFontScalePreset, fontPreset)
+                            .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .archivedRow(item):
+            let model = archivedRowModel(
+                for: item,
+                projection: projection,
+                selectionState: selectionState,
+                creatorDisplayNames: creatorDisplayNames,
+                metrics: stashedRowMetrics
+            )
+            return AppKitSidebarCellBuildResult(
+                renderKey: .archivedRow(model: model),
+                view: {
+                    AnyView(
+                        AgentSidebarArchivedRow(
+                            stashed: item.row.stashed,
+                            model: model,
+                            actions: rowActions
+                        )
+                        .equatable()
+                        .environment(\.repoPromptFontScalePreset, fontPreset)
+                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func hostedActiveRowView(
+        item: AgentSidebarRenderedActiveRow,
+        model: AgentSidebarActiveRowModel,
+        workspaceID: UUID?,
+        canDragRow: Bool,
+        dropEdge: AgentSidebarDropEdge?
     ) -> some View {
-        let model = rowModel(
-            for: item,
-            projection: projection,
-            sidebarSnapshot: sidebarSnapshot,
-            selectionState: selectionState,
-            rootTabIDsBySection: rootTabIDsBySection
-        )
         let rowView = AgentSidebarActiveRow(model: model, actions: rowActions)
             .equatable()
-            .onAppear {
-                if rowActions.recordRowAppeared(
-                    occurrenceID: item.id,
-                    session: item.session,
-                    renderedFacts: model.oversight
-                ) {
-                    sessionLinkProjectionRevision &+= 1
-                }
-            }
-            .onDisappear {
-                rowActions.recordRowDisappeared(occurrenceID: item.id)
-            }
-        if allowsDragReorder, item.session.depth == 0, let section = item.containingSection {
-            let dropEdge = dragCoordinator.dropEdge(for: .row(item.session.tabID))
+        if canDragRow, let section = item.containingSection {
             rowView
                 .overlay(alignment: .top) {
                     if dropEdge == .before {
@@ -1243,7 +1496,7 @@ struct AgentModeSessionsListView: View, Equatable {
                 .onDrag {
                     dragCoordinator.beginSessionDrag(
                         tabID: item.session.tabID, sessionID: item.session.sessionID,
-                        workspaceID: projection.workspaceID, sourceSection: section
+                        workspaceID: workspaceID, sourceSection: section
                     )
                 }
                 .onDrop(
@@ -1252,8 +1505,7 @@ struct AgentModeSessionsListView: View, Equatable {
                         targetTabID: item.session.tabID,
                         targetSessionID: item.session.sessionID,
                         targetSection: section,
-                        projection: projection,
-                        rootTabIDsBySection: rootTabIDsBySection
+                        workspaceID: workspaceID
                     )
                 )
         } else {
@@ -1262,66 +1514,7 @@ struct AgentModeSessionsListView: View, Equatable {
     }
 
     @ViewBuilder
-    private func archivedSessionsSectionView(
-        projection: AgentModeViewModel.SidebarListProjection,
-        selectionState: AgentSidebarSelectionState,
-        allowsDirectMutations: Bool,
-        archivedHeaderProgressOperation: AgentSidebarBulkActionOperation?,
-        creatorDisplayNames: [UUID: String],
-        stashedRowMetrics: AgentStashedSessionRowMetrics
-    ) -> some View {
-        Divider()
-            .padding(.vertical, dividerVerticalPadding)
-
-        let archivedCount = archivedHeaderProgressOperation?.targetCount
-            ?? projection.archivedSessionTabsForHeader.count
-        AgentSidebarSectionHeader(
-            title: "Archived Sessions",
-            rowCount: archivedCount,
-            isCollapsed: !archivedSessionsExpanded,
-            isFirst: true,
-            isToggleDisabled: isSearchingSessions,
-            onToggle: {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    agentModeVM.toggleSidebarSectionCollapsed(.archived)
-                }
-            }
-        ) {
-            archivedSectionTrailingControls(
-                projection: projection,
-                allowsDirectMutations: allowsDirectMutations,
-                archivedHeaderProgressOperation: archivedHeaderProgressOperation
-            )
-        }
-        .padding(.bottom, archivedSessionsExpanded ? fontPreset.scaledClamped(4, max: 6) : 0)
-
-        if archivedSessionsExpanded {
-            AgentSidebarKeyedRowList(
-                items: projection.renderedArchivedRows,
-                spacing: listRowSpacing,
-                showsHeader: \.showsHeader,
-                headerTitle: \.headerTitle,
-                isFirstHeader: \.isFirstHeader
-            ) { item in
-                AgentSidebarArchivedRow(
-                    stashed: item.row.stashed,
-                    model: archivedRowModel(
-                        for: item,
-                        projection: projection,
-                        selectionState: selectionState,
-                        creatorDisplayNames: creatorDisplayNames,
-                        metrics: stashedRowMetrics
-                    ),
-                    actions: rowActions
-                )
-                .equatable()
-            }
-        }
-    }
-
-    @ViewBuilder
     private func archivedSectionTrailingControls(
-        projection: AgentModeViewModel.SidebarListProjection,
         allowsDirectMutations: Bool,
         archivedHeaderProgressOperation: AgentSidebarBulkActionOperation?
     ) -> some View {
@@ -1337,48 +1530,40 @@ struct AgentModeSessionsListView: View, Equatable {
             .accessibilityLabel("Clearing archived sessions")
         } else {
             Button("Clear…") {
-                showingClearArchivedConfirmation = true
+                pendingArchiveClear = rowActions.archiveClearRequest()
             }
             .buttonStyle(.plain)
             .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
             .foregroundStyle(.tertiary)
             .disabled(!allowsDirectMutations)
-            .popover(isPresented: $showingClearArchivedConfirmation, arrowEdge: .bottom) {
-                clearArchivedConfirmationPopover(
-                    projection: projection,
-                    allowsDirectMutations: allowsDirectMutations
-                )
+            .popover(item: $pendingArchiveClear, arrowEdge: .bottom) { request in
+                clearArchivedConfirmationPopover(request, allowsDirectMutations: allowsDirectMutations)
             }
         }
     }
 
     private func clearArchivedConfirmationPopover(
-        projection: AgentModeViewModel.SidebarListProjection,
+        _ request: AgentSidebarActiveRowActions.ArchiveClearRequest,
         allowsDirectMutations: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Clear archived sessions?")
                 .font(.headline)
-            Text("This permanently deletes \(projection.archivedSessionTabsForHeader.count) archived sessions. Related active and archived sub-agent chats may also be deleted.")
+            Text("This permanently deletes \(request.targets.count) archived sessions. Related active and archived sub-agent chats may also be deleted.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button("Cancel") {
-                    showingClearArchivedConfirmation = false
+                    pendingArchiveClear = nil
                 }
                 Button("Clear") {
-                    showingClearArchivedConfirmation = false
-                    guard let workspaceID = projection.workspaceID,
+                    guard pendingArchiveClear?.id == request.id else { return }
+                    pendingArchiveClear = nil
+                    let workspaceID = request.workspaceID
+                    guard rowActions.isCurrent(request),
                           agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
                     else { return }
-                    let archivedTargets = Set(projection.archivedSessionTabsForHeader.map {
-                        PromptViewModel.ArchivedTabMutationTarget(
-                            stashedTabID: $0.id,
-                            tabID: $0.tab.id
-                        )
-                    })
-                    guard !archivedTargets.isEmpty else { return }
                     performBulkAction(
                         .delete,
                         origin: .command,
@@ -1386,7 +1571,7 @@ struct AgentModeSessionsListView: View, Equatable {
                         targets: .init(
                             workspaceID: workspaceID,
                             activeDeleteTabIDs: [],
-                            archivedDeleteTargets: archivedTargets,
+                            archivedDeleteTargets: request.targets,
                             stashTabIDs: [],
                             pinTabIDs: [],
                             unpinTabIDs: []
@@ -1662,50 +1847,6 @@ private struct AgentSidebarDateSectionHeader: View {
 @MainActor
 enum AgentSidebarDayClock {
     static var now: () -> Date = { Date() }
-}
-
-/// One `ForEach`, keyed by each row's own id. The active list, the archived
-/// list, and the click tests all use this view. A date-section or thread-group
-/// `ForEach` around these rows changes identity during a press and cancels the tap.
-struct AgentSidebarKeyedRowList<Item: Identifiable, Row: View>: View {
-    let items: [Item]
-    var spacing: CGFloat = 2
-    let showsHeader: (Item) -> Bool
-    let headerTitle: (Item) -> String
-    let isFirstHeader: (Item) -> Bool
-    /// Replaces the date header for an item (sidebar group sections).
-    var customHeader: ((Item) -> AnyView?)?
-    var showsRow: (Item) -> Bool = { _ in true }
-    @ViewBuilder let row: (Item) -> Row
-
-    var body: some View {
-        ForEach(items) { item in
-            AgentSidebarRowContainer(spacing: spacing) {
-                if let header = customHeader?(item) {
-                    header
-                } else if showsHeader(item) {
-                    AgentSidebarDateSectionHeader(
-                        title: headerTitle(item),
-                        isFirst: isFirstHeader(item)
-                    )
-                }
-                if showsRow(item) {
-                    row(item)
-                }
-            }
-        }
-    }
-}
-
-/// Give the lazy stack one child per occurrence. Defer the header and row builders
-/// until the child is materialized, including the row's live oversight lookups.
-private struct AgentSidebarRowContainer<Content: View>: View {
-    let spacing: CGFloat
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        VStack(spacing: spacing, content: content)
-    }
 }
 
 // MARK: - Stashed Row Metrics

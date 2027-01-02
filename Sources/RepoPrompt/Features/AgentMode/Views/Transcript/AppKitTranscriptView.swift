@@ -144,6 +144,14 @@ final class TranscriptNSScrollView: NSScrollView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func mouseMoved(with _: NSEvent) {
+        // Absorb mouse-move events at the scroll-view boundary. Cell `NSHostingView`s already
+        // process hover via their own tracking areas before forwarding up the responder chain;
+        // letting `mouseMoved` bubble into outer SwiftUI `NSHostingView`s triggers redundant
+        // `HoverEventDispatcher` → `NSViewResponder.platformViewHitTest` traversals back down
+        // through `NSSplitView`, `NSScrollView`, and every mounted cell.
+    }
+
     override func scrollWheel(with event: NSEvent) {
         let oldOriginY = contentView.bounds.origin.y
         isProcessingWheel = true
