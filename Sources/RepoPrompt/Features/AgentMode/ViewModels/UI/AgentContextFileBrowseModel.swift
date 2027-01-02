@@ -186,7 +186,10 @@ final class AgentContextFileBrowseModel {
 
     private(set) var phase: AgentContextFileBrowsePhase = .inactive
     private(set) var roots: [AgentContextFileBrowseRoot] = []
-    private(set) var rows: [AgentContextFileBrowseRow] = []
+    private(set) var rows: [AgentContextFileBrowseRow] = [] {
+        didSet { rowsRevision &+= 1 }
+    }
+
     private(set) var visibleInteractiveRowOrder: [AgentContextFileBrowseNodeID] = []
     private(set) var searchGroups: [AgentContextFileBrowseSearchRootGroup] = []
     private(set) var expandedNodeIDs: Set<AgentContextFileBrowseNodeID> = []
@@ -202,8 +205,13 @@ final class AgentContextFileBrowseModel {
     private(set) var codeMapsGloballyDisabled = false
     // Publish once per batch. The file and container indexes below can change thousands
     // of times during one operation, without changing any visible row descriptors.
+    private var rowsRevision: UInt64 = 0
     private var tokenReadinessRevision: UInt64 = 0
     private var rowStatusRevision: UInt64 = 0
+
+    var displayRevision: (rows: UInt64, token: UInt64, status: UInt64) {
+        (rowsRevision, tokenReadinessRevision, rowStatusRevision)
+    }
 
     @ObservationIgnored private let service: AgentContextFileBrowseService
     @ObservationIgnored private let estimator: AgentContextFileSizeEstimator
@@ -385,7 +393,9 @@ final class AgentContextFileBrowseModel {
     }
 
     func updateMutationRouteProof(_ proof: AgentContextFileBrowseRouteProof?) {
+        guard mutationRouteProof != proof else { return }
         mutationRouteProof = proof
+        rowStatusRevision &+= 1
     }
 
     func applySelectionChange(
@@ -424,7 +434,6 @@ final class AgentContextFileBrowseModel {
         guard mode != .codemapOnly || !codeMapsGloballyDisabled else { return }
         addMode = mode
         rebuildContainerAggregates()
-        rebuildRows()
     }
 
     func setCodeMapsGloballyDisabled(_ disabled: Bool) {
@@ -432,7 +441,6 @@ final class AgentContextFileBrowseModel {
         codeMapsGloballyDisabled = disabled
         if disabled { addMode = .full }
         rebuildContainerAggregates()
-        rebuildRows()
     }
 
     func heldMode(for file: AgentContextFileBrowseFile) -> AgentContextFileBrowseHeldMode? {
@@ -629,6 +637,19 @@ final class AgentContextFileBrowseModel {
         return true
     }
 
+    func toggleFocusedRow() -> Bool {
+        guard case let .row(nodeID) = focusTarget else { return false }
+        switch nodeID {
+        case .root, .folder:
+            return toggleContainer(nodeID)
+        case let .file(id):
+            guard let file = filesByID[id] else { return false }
+            return toggleFile(file)
+        case .searchRootHeader, .searchDirectoryHeader:
+            return false
+        }
+    }
+
     func focusNextRow() {
         moveFocus(offset: 1)
     }
@@ -685,7 +706,6 @@ final class AgentContextFileBrowseModel {
             return manual.contains(normalized) ? nil : normalized
         })
         rowStatusRevision &+= 1
-        rebuildRows()
     }
 
     private func updateSelectionAggregates(
