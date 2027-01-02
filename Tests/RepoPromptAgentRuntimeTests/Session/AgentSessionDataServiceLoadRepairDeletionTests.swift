@@ -1328,6 +1328,101 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
         XCTAssertEqual(try fixture.index(in: folder).entries.map(\.id), [second.id])
     }
 
+    func testFlushPendingMetadataIndexUpdatesPersistsCoalescedRowsAndPassesEntryCount() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let gate = fixture.gate
+        let service = AgentSessionDataService(metadataIndexUpdateDelayForEntryCount: { count in
+            XCTAssertEqual(count, 2)
+            await gate.enterAndWait()
+        })
+        var first = fixture.session(name: "First")
+        let second = fixture.session(name: "Second")
+        let url = try await service.saveAgentSession(first, for: fixture.workspace, preparation: .alreadyCanonicalTranscript)
+        let folder = url.deletingLastPathComponent()
+        _ = try await service.saveAgentSession(second, for: fixture.workspace, preparation: .alreadyCanonicalTranscript)
+        first.name = "Updated during coalescing"
+        _ = try await service.saveAgentSession(first, for: fixture.workspace, preparation: .alreadyCanonicalTranscript)
+        guard await gate.waitUntilEntered() else { return }
+        XCTAssertEqual(try fixture.index(in: folder).entries.first(where: { $0.id == first.id })?.name, "First")
+
+        await service.flushPendingMetadataIndexUpdates()
+
+        let flushed = try fixture.index(in: folder)
+        XCTAssertEqual(flushed.entries.first(where: { $0.id == first.id })?.name, first.name)
+        XCTAssertTrue(flushed.entries.contains { $0.id == second.id })
+        let remainingTask = await service.test_pendingMetadataIndexUpdate(forAgentSessionsFolder: folder)
+        XCTAssertNil(remainingTask)
+    }
+
+    func testReconcileRepairsReplacedIndexEvenWhenCachedRowsMatch() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session(name: "Still on disk")
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace, preparation: .alreadyCanonicalTranscript)
+        let folder = url.deletingLastPathComponent()
+        let indexURL = folder.appendingPathComponent("AgentSessionIndex.json")
+        let byteCount = try Data(contentsOf: indexURL).count
+        try Data(repeating: 0, count: byteCount).write(to: indexURL, options: .atomic)
+
+        _ = try await fixture.service.indexedAgentSessionMetadataRecords(for: fixture.workspace)
+        await fixture.service.test_waitForMetadataIndexReconciliation(forAgentSessionsFolder: folder)
+
+        XCTAssertEqual(try fixture.index(in: folder).entries.map(\.id), [session.id])
+        let writes = await fixture.service.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
+        XCTAssertEqual(writes, 2)
+    }
+
+    func testReconcileRepairsUnpublishedRowsAfterFailedFlush() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        var session = fixture.session(name: "Original")
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace, preparation: .alreadyCanonicalTranscript)
+        let folder = url.deletingLastPathComponent()
+        let indexURL = folder.appendingPathComponent("AgentSessionIndex.json")
+        let backup = folder.appendingPathComponent("PreviousIndex")
+        session.name = "Updated"
+        _ = try await fixture.service.saveAgentSession(session, for: fixture.workspace, preparation: .alreadyCanonicalTranscript)
+        guard await fixture.gate.waitUntilEntered() else { return }
+
+        // Block atomic publication without changing the authoritative session.
+        let files = FileManager.default
+        try files.moveItem(at: indexURL, to: backup)
+        try files.createDirectory(at: indexURL, withIntermediateDirectories: false)
+        await fixture.service.flushPendingMetadataIndexUpdates()
+        try files.removeItem(at: indexURL)
+        try files.moveItem(at: backup, to: indexURL)
+        XCTAssertEqual(try fixture.index(in: folder).entries.map(\.name), ["Original"])
+
+        _ = try await fixture.service.indexedAgentSessionMetadataRecords(for: fixture.workspace)
+        await fixture.service.test_waitForMetadataIndexReconciliation(forAgentSessionsFolder: folder)
+
+        XCTAssertEqual(try fixture.index(in: folder).entries.map(\.name), ["Updated"])
+    }
+
+    func testReconcileDoesNotReuseStaleMetricsForDifferentSessionMetadata() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session(name: "No transcript")
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace, preparation: .alreadyCanonicalTranscript)
+        let folder = url.deletingLastPathComponent()
+        let indexURL = folder.appendingPathComponent("AgentSessionIndex.json")
+        var stale = try fixture.index(in: folder)
+        let persistedAt = try XCTUnwrap(stale.entries.first).savedAt
+        stale.entries[0].savedAt = persistedAt.addingTimeInterval(-60)
+        stale.entries[0].toolCallCount = 8
+        stale.entries[0].keyPaths = ["Stale.swift"]
+        try JSONEncoder().encode(stale).write(to: indexURL, options: .atomic)
+
+        let restarted = AgentSessionDataService()
+        _ = try await restarted.indexedAgentSessionMetadataRecords(for: fixture.workspace)
+        await restarted.test_waitForMetadataIndexReconciliation(forAgentSessionsFolder: folder)
+
+        let repaired = try XCTUnwrap(fixture.index(in: folder).entries.first)
+        XCTAssertEqual(repaired.savedAt, persistedAt)
+        XCTAssertTrue(repaired.lacksTranscriptDerivedFields)
+    }
+
     func testReconcileRepairsUnflushedUpdatesFromAuthoritativeSessionFiles() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }

@@ -386,6 +386,11 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         guard !Task.isCancelled else { return }
         await NotificationService.shared.prepareForTermination()
         await profileSaveSettlement
+
+        // Session files are already durable. Spend only the remaining shutdown
+        // budget on the derived index, after servers and profile saves settle.
+        guard !Task.isCancelled else { return }
+        await AgentSessionDataService.shared.flushPendingMetadataIndexUpdates()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
