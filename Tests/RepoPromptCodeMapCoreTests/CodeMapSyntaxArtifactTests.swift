@@ -250,6 +250,35 @@ final class CodeMapSyntaxArtifactTests: XCTestCase {
         )
     }
 
+    func testPipelineIdentityAndArtifactKeyCanonicalByteCountMatchesCanonicalBytes() throws {
+        let queryDigest = try CodeMapSHA256Digest(bytes: Data(repeating: 0xAB, count: 32))
+        let pipeline = try CodeMapPipelineIdentity(
+            languageID: .swift,
+            decoderPolicy: .workspaceAutomaticV1,
+            grammarRevision: String(repeating: "a", count: 40),
+            treeSitterABIVersion: 14,
+            codeMapQuerySHA256: queryDigest,
+            extractorVersion: CodeMapSemanticVersion(major: 2, minor: 1, patch: 3),
+            generatorVersion: CodeMapSemanticVersion(major: 1, minor: 0, patch: 4),
+            artifactSchemaVersion: 2,
+            oversizeParsePolicyVersion: 1,
+            limits: CodeMapPipelineIdentity.requiredLimitNames.enumerated().map { index, name in
+                CodeMapPipelineNamedLimit(name: name, value: UInt64((index + 1) * 1000))
+            },
+            flags: CodeMapPipelineIdentity.requiredFlagNames.enumerated().map { index, name in
+                CodeMapPipelineNamedFlag(name: name, enabled: index.isMultiple(of: 2))
+            }
+        )
+        XCTAssertEqual(pipeline.canonicalByteCount, pipeline.canonicalBytes.count)
+
+        let artifactKey = CodeMapArtifactKey(
+            rawSHA256: CodeMapRawSourceDigest(bytes: Data(repeating: 0xCD, count: 32)),
+            rawByteCount: 123_456,
+            pipelineIdentity: pipeline
+        )
+        XCTAssertEqual(artifactKey.canonicalByteCount, artifactKey.canonicalBytes.count)
+    }
+
     private func recursiveKeys(_ value: Any) -> [String] {
         if let dictionary = value as? [String: Any] {
             return dictionary.flatMap { key, value in [key] + recursiveKeys(value) }

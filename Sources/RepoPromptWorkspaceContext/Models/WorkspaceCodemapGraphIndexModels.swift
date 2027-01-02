@@ -480,32 +480,31 @@ struct WorkspaceCodemapGraphIndexProgressDelta: Hashable {
 }
 
 enum WorkspaceCodemapGraphIndexByteAccounting {
-    static func normalizedByteCount(
-        entries: [WorkspaceCodemapGraphIndexEntry]
+    static let headerByteCount: UInt64 = 128
+
+    static func entryByteCount(
+        _ entry: WorkspaceCodemapGraphIndexEntry
     ) -> Result<UInt64, WorkspaceCodemapGraphIndexAccountingError> {
         do {
-            var bytes: UInt64 = 128
-            for entry in entries {
-                bytes = try add(bytes, UInt64(160))
-                bytes = try add(bytes, entry.identity.standardizedRootPath.utf8.count)
-                bytes = try add(bytes, entry.identity.standardizedRelativePath.utf8.count)
-                bytes = try add(bytes, entry.identity.standardizedFullPath.utf8.count)
-                bytes = try add(bytes, entry.pipelineIdentity.canonicalBytes.count)
-                switch entry.outcome {
-                case let .contributed(contribution), let .empty(contribution):
-                    bytes = try add(bytes, contribution.artifactKey.canonicalBytes.count)
-                    bytes = try add(bytes, UInt64(CodeMapSHA256Digest.byteCount))
-                    for name in contribution.sortedUniqueDefinitions {
-                        bytes = try add(bytes, UInt64(16))
-                        bytes = try add(bytes, name.utf8.count)
-                    }
-                    for name in contribution.sortedUniqueReferences {
-                        bytes = try add(bytes, UInt64(16))
-                        bytes = try add(bytes, name.utf8.count)
-                    }
-                case .terminalArtifact, .terminalExcluded:
-                    bytes = try add(bytes, UInt64(8))
+            var bytes: UInt64 = 160
+            bytes = try add(bytes, entry.identity.standardizedRootPath.utf8.count)
+            bytes = try add(bytes, entry.identity.standardizedRelativePath.utf8.count)
+            bytes = try add(bytes, entry.identity.standardizedFullPath.utf8.count)
+            bytes = try add(bytes, entry.pipelineIdentity.canonicalByteCount)
+            switch entry.outcome {
+            case let .contributed(contribution), let .empty(contribution):
+                bytes = try add(bytes, contribution.artifactKey.canonicalByteCount)
+                bytes = try add(bytes, UInt64(CodeMapSHA256Digest.byteCount))
+                for name in contribution.sortedUniqueDefinitions {
+                    bytes = try add(bytes, UInt64(16))
+                    bytes = try add(bytes, name.utf8.count)
                 }
+                for name in contribution.sortedUniqueReferences {
+                    bytes = try add(bytes, UInt64(16))
+                    bytes = try add(bytes, name.utf8.count)
+                }
+            case .terminalArtifact, .terminalExcluded:
+                bytes = try add(bytes, UInt64(8))
             }
             return .success(bytes)
         } catch let error as WorkspaceCodemapGraphIndexAccountingError {
@@ -513,6 +512,37 @@ enum WorkspaceCodemapGraphIndexByteAccounting {
         } catch {
             preconditionFailure("Unexpected graph-index byte-accounting error: \(error)")
         }
+    }
+
+    static func adding(
+        _ lhs: UInt64,
+        _ rhs: UInt64
+    ) -> Result<UInt64, WorkspaceCodemapGraphIndexAccountingError> {
+        let (next, overflow) = lhs.addingReportingOverflow(rhs)
+        guard !overflow else {
+            return .failure(.overflow(.stagedGraphBytes))
+        }
+        return .success(next)
+    }
+
+    static func normalizedByteCount(
+        entries: [WorkspaceCodemapGraphIndexEntry]
+    ) -> Result<UInt64, WorkspaceCodemapGraphIndexAccountingError> {
+        var bytes = headerByteCount
+        for entry in entries {
+            switch entryByteCount(entry) {
+            case let .success(entryBytes):
+                switch adding(bytes, entryBytes) {
+                case let .success(next):
+                    bytes = next
+                case let .failure(error):
+                    return .failure(error)
+                }
+            case let .failure(error):
+                return .failure(error)
+            }
+        }
+        return .success(bytes)
     }
 
     private static func add(_ current: UInt64, _ value: Int) throws -> UInt64 {

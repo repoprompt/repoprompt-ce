@@ -523,24 +523,29 @@ extension WorkspaceCodemapBindingEngine {
     ) -> GraphIndexChangeGroupingResult {
         var groups: [GraphIndexChangeGroup] = []
         var currentEntries: [WorkspaceCodemapGraphIndexEntry] = []
-        var currentBytes: UInt64 = 0
+        var currentBytes = WorkspaceCodemapGraphIndexByteAccounting.headerByteCount
+
         for entry in entries {
-            let proposedEntries = currentEntries + [entry]
+            let entryBytes: UInt64
+            switch WorkspaceCodemapGraphIndexByteAccounting.entryByteCount(entry) {
+            case let .success(value): entryBytes = value
+            case let .failure(error): return .budget(graphIndexOverflowBudget(error))
+            }
+
             let proposedBytes: UInt64
-            switch WorkspaceCodemapGraphIndexByteAccounting.normalizedByteCount(
-                entries: proposedEntries
-            ) {
+            switch WorkspaceCodemapGraphIndexByteAccounting.adding(currentBytes, entryBytes) {
             case let .success(value): proposedBytes = value
             case let .failure(error): return .budget(graphIndexOverflowBudget(error))
             }
+
             if !currentEntries.isEmpty,
                proposedBytes > policy.maximumGraphIndexChangeByteCount
             {
                 groups.append(GraphIndexChangeGroup(entries: currentEntries, byteCount: currentBytes))
-                currentEntries = [entry]
                 let singleEntryBytes: UInt64
-                switch WorkspaceCodemapGraphIndexByteAccounting.normalizedByteCount(
-                    entries: currentEntries
+                switch WorkspaceCodemapGraphIndexByteAccounting.adding(
+                    WorkspaceCodemapGraphIndexByteAccounting.headerByteCount,
+                    entryBytes
                 ) {
                 case let .success(value): singleEntryBytes = value
                 case let .failure(error): return .budget(graphIndexOverflowBudget(error))
@@ -552,6 +557,7 @@ extension WorkspaceCodemapBindingEngine {
                         limit: policy.maximumGraphIndexChangeByteCount
                     ))
                 }
+                currentEntries = [entry]
                 currentBytes = singleEntryBytes
             } else {
                 guard proposedBytes <= policy.maximumGraphIndexChangeByteCount else {
@@ -561,7 +567,7 @@ extension WorkspaceCodemapBindingEngine {
                         limit: policy.maximumGraphIndexChangeByteCount
                     ))
                 }
-                currentEntries = proposedEntries
+                currentEntries.append(entry)
                 currentBytes = proposedBytes
             }
         }
