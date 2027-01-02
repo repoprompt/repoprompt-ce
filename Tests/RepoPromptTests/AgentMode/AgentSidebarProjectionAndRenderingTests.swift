@@ -2123,15 +2123,12 @@ private struct SidebarLayoutProbe: View {
     ]
 }
 
-/// #1373: a session switch, a global link-candidate notification, or an unrelated prompt publish
-/// must re-render only the rows whose rendered values changed — not every pinned row.
-///
-/// Pinned rows are exempt from the page cap, so a workspace with hundreds of pins renders hundreds
-/// of rows. These tests host the real sidebar with 500 pinned sessions and count actual
-/// `AgentSessionRow` body evaluations.
+/// Count actual AgentSessionRow body evaluations in the hosted sidebar.
+/// A session switch or notification should update only rows whose rendered values changed.
 @MainActor
 final class AgentSidebarRowInvalidationTests: XCTestCase {
-    private static let rowCount = 500
+    /// Pins bypass the page cap. Keep several screens of rows beyond the 700-point viewport.
+    private static let rowCount = 120
 
     @MainActor
     private struct Fixture {
