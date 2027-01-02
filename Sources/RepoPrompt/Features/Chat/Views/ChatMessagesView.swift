@@ -88,15 +88,19 @@ struct ChatMessagesView: View {
     @State private var loadingSessionID: UUID?
     @State private var pinnedOverrideSessionID: UUID?
 
-    /// Used to force-refresh the ScrollView.
+    /// Used to reset AppKit scroll position and cached row heights on session switches.
     @State private var refreshToken = UUID()
+    @State private var scrollToBottomToken: UInt64 = 0
+    @State private var scrollToBottomAnimated = false
 
-    /// If < macOS 15.0, we never allow autoScrollEnabled to be true.
-    private var supportsAutoScroll: Bool {
-        if #available(macOS 15.0, *) {
-            return true
-        }
-        return false
+    private struct MessageRowRenderKey: Equatable {
+        let message: AIChatMessage
+        let isLatestMessage: Bool
+        let oracleElapsedSeconds: Double?
+        let mutationSessionID: UUID?
+        let isSessionStreaming: Bool
+        let debugMode: Bool
+        let actionPolicy: ChatTranscriptActionPolicy
     }
 
     init(
@@ -133,164 +137,99 @@ struct ChatMessagesView: View {
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ZStack(alignment: .bottomTrailing) {
-                versionedScrollableContent(proxy: proxy)
+        ZStack(alignment: .bottomTrailing) {
+            appKitMessagesList
 
-                // --------------------------------------------------------------------------
-                // Bottom-right overlay: refresh button + play/pause/scroll button stacked
-                // --------------------------------------------------------------------------
-                VStack(spacing: 12) {
-                    // Scroll to bottom button
-                    if showsScrollControls, shouldShowScrollToBottomButton {
-                        Button(action: {
-                            handleBottomButtonTap(proxy: proxy)
-                        }) {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .resizable()
-                                .frame(width: 30, height: 30)
-                                .foregroundColor(.accentColor)
-                        }
-                        .buttonStyle(SmallRoundButtonStyle())
-                        .hoverTooltip("Scroll to bottom")
+            // --------------------------------------------------------------------------
+            // Bottom-right overlay: scroll to bottom button
+            // --------------------------------------------------------------------------
+            VStack(spacing: 12) {
+                if showsScrollControls, shouldShowScrollToBottomButton {
+                    Button(action: handleBottomButtonTap) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .resizable()
+                            .frame(width: 30, height: 30)
+                            .foregroundColor(.accentColor)
                     }
+                    .buttonStyle(SmallRoundButtonStyle())
+                    .hoverTooltip("Scroll to bottom")
                 }
-                .padding(.trailing, 16)
-                .padding(.bottom, 16 + bottomOcclusion)
+            }
+            .padding(.trailing, 16)
+            .padding(.bottom, 16 + bottomOcclusion)
 
-                if sessionIDOverride == nil, let switchingSessionID = viewModel.sessionSwitchInProgressID {
-                    sessionSwitchOverlay(for: switchingSessionID)
-                } else if let loadingSessionID {
-                    sessionSwitchOverlay(for: loadingSessionID)
-                }
+            if sessionIDOverride == nil, let switchingSessionID = viewModel.sessionSwitchInProgressID {
+                sessionSwitchOverlay(for: switchingSessionID)
+            } else if let loadingSessionID {
+                sessionSwitchOverlay(for: loadingSessionID)
             }
-            .onAppear {
-                if autoScrollOnAppear {
-                    // Scroll to the bottom immediately with no animation
-                    scrollToBottom(proxy, true, false)
-                }
+        }
+        .onAppear {
+            if autoScrollOnAppear {
+                scrollToBottom(true, false)
             }
-            .onReceive(viewModel.transcriptChanges(for: renderedSessionID)) { changedSessionID in
-                // The displayed session can change before SwiftUI replaces the old subscription.
-                guard changedSessionID == renderedSessionID else { return }
-                transcriptRevision &+= 1
-            }
-            .task(id: sessionIDOverride) {
-                guard let sessionIDOverride else {
-                    loadingSessionID = nil
-                    releasePinnedOverrideSession()
-                    return
-                }
-                pinOverrideSession(sessionIDOverride)
-                let needsLoad = viewModel.sessionNeedsMessageLoad(for: sessionIDOverride)
-                didChatChange = autoScrollOnAppear && renderedMessages.isEmpty
-                if needsLoad {
-                    loadingSessionID = sessionIDOverride
-                    _ = await viewModel.ensureSessionMessagesLoaded(sessionIDOverride)
-                    if !Task.isCancelled, loadingSessionID == sessionIDOverride {
-                        loadingSessionID = nil
-                    }
-                } else {
-                    loadingSessionID = nil
-                }
-            }
-            .onDisappear {
-                scrollWorkGate.cancel()
+        }
+        .onReceive(viewModel.transcriptChanges(for: renderedSessionID)) { changedSessionID in
+            // The displayed session can change before SwiftUI replaces the old subscription.
+            guard changedSessionID == renderedSessionID else { return }
+            transcriptRevision &+= 1
+        }
+        .task(id: sessionIDOverride) {
+            guard let sessionIDOverride else {
                 loadingSessionID = nil
                 releasePinnedOverrideSession()
+                return
             }
-            .onChange(of: bottomOcclusion) { _, _ in
-                guard autoScrollEnabled else { return }
-                scrollToBottom(proxy, true, false)
-            }
-
-            // Whenever the message list changes, if auto-scroll is enabled, scroll down.
-            .onChange(of: renderedMessages) { _, _ in
-                if autoScrollEnabled || didChatChange {
-                    scrollToBottom(proxy, didChatChange, !didChatChange) // no animation on restore
-                    didChatChange = false
+            pinOverrideSession(sessionIDOverride)
+            let needsLoad = viewModel.sessionNeedsMessageLoad(for: sessionIDOverride)
+            didChatChange = autoScrollOnAppear && renderedMessages.isEmpty
+            if needsLoad {
+                loadingSessionID = sessionIDOverride
+                _ = await viewModel.ensureSessionMessagesLoaded(sessionIDOverride)
+                if !Task.isCancelled, loadingSessionID == sessionIDOverride {
+                    loadingSessionID = nil
                 }
+            } else {
+                loadingSessionID = nil
             }
-
-            // When AI response starts => refresh & optionally scroll down,
-            // When AI finishes => disable auto-scroll.
-            .onChange(of: isRenderedSessionStreaming) { _, isInProgress in
-                if isInProgress {
-                    setAutoScrollEnabled(true)
-                    scrollToBottom(proxy, false)
-                } else {
-                    setAutoScrollEnabled(false)
-                }
+        }
+        .onDisappear {
+            scrollWorkGate.cancel()
+            loadingSessionID = nil
+            releasePinnedOverrideSession()
+        }
+        .onChange(of: bottomOcclusion) { _, _ in
+            guard autoScrollEnabled else { return }
+            scrollToBottom(true, false)
+        }
+        .onChange(of: renderedMessages) { _, _ in
+            if autoScrollEnabled || didChatChange {
+                scrollToBottom(didChatChange, !didChatChange)
+                didChatChange = false
             }
-
-            // If the session changes, we reset layout, re-enable auto-scroll (if allowed), and scroll down.
-            .onChange(of: renderedSessionID) { _, _ in
-                guard sessionIDOverride == nil else { return }
-                scrollWorkGate.cancel()
-                didChatChange = true
-                refreshToken = UUID() // force view refresh
-                if isRenderedSessionStreaming {
-                    setAutoScrollEnabled(true)
-                }
+        }
+        .onChange(of: isRenderedSessionStreaming) { _, isInProgress in
+            if isInProgress {
+                setAutoScrollEnabled(true)
+                scrollToBottom(false)
+            } else {
+                setAutoScrollEnabled(false)
+            }
+        }
+        .onChange(of: renderedSessionID) { _, _ in
+            guard sessionIDOverride == nil else { return }
+            scrollWorkGate.cancel()
+            didChatChange = true
+            refreshToken = UUID()
+            if isRenderedSessionStreaming {
+                setAutoScrollEnabled(true)
             }
         }
     }
 
-    // MARK: - Versioned Scrollable Content
+    // MARK: - Virtualized AppKit Transcript
 
-    /// Uses `.onScrollPhaseChange` on macOS 15+ to detect manual scrolling.
-    @ViewBuilder
-    private func versionedScrollableContent(proxy: ScrollViewProxy) -> some View {
-        if #available(macOS 15.0, *) {
-            ScrollView {
-                messageListContent
-            }
-            .id(refreshToken)
-            .transaction { txn in
-                if didChatChange { txn.disablesAnimations = true }
-            }
-            .onScrollGeometryChange(for: ChatTranscriptNearBottomZone.self) { geometry in
-                ChatTranscriptNearBottomZone.classify(
-                    contentHeight: geometry.contentSize.height,
-                    visibleMaxY: geometry.visibleRect.maxY
-                )
-            } action: { _, zone in
-                let next = zone.updatedNearBottom(current: isNearBottom)
-                if next != isNearBottom {
-                    isNearBottom = next
-                }
-            }
-            .onScrollPhaseChange { _, newPhase in
-                if newPhase == .interacting {
-                    // Manual scrolling takes precedence over a queued follow request.
-                    scrollWorkGate.cancel()
-                    didChatChange = false
-                    setAutoScrollEnabled(false)
-                }
-            }
-        } else {
-            // For older macOS, we just present the scroll view without auto-scroll functionality.
-            ScrollView {
-                messageListContent
-            }
-            .id(refreshToken)
-            .transaction { txn in
-                if didChatChange { txn.disablesAnimations = true }
-            }
-        }
-    }
-
-    /// The core message list, shared by both macOS 15+ and older code paths.
-    private var messageListContent: some View {
-        messagesStack()
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func messagesStack() -> some View {
-        // Lazy so only visible rows are materialized; an eager VStack built the entire
-        // transcript every scroll frame, which dominated main-thread layout/CA work.
-        // Read the rendered messages and latest id once so both stay coherent.
+    private var appKitMessagesList: some View {
         let messages = renderedMessages
         let latestMessageID = messages.last?.id
         let owner = actionPolicy.mutationSessionID(
@@ -299,59 +238,60 @@ struct ChatMessagesView: View {
         )
         let isSessionStreaming = owner != nil && isRenderedSessionStreaming
         let debugMode = viewModel.debugMode
-        return VStack(alignment: .leading, spacing: 20) {
-            LazyVStack(alignment: .leading, spacing: 20) {
-                topSentinel
-                ForEach(messages) { message in
-                    MessageBubble(
-                        message: message,
-                        viewModel: viewModel,
-                        isLatestMessage: message.id == latestMessageID,
-                        actionPolicy: actionPolicy,
-                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message),
-                        mutationSessionID: owner,
-                        isSessionStreaming: message.isUser && isSessionStreaming,
-                        debugMode: !message.isUser && debugMode
-                    )
-                    .equatable()
-                    .id(message.id)
-                }
-            }
-            bottomTarget
-            versionedBottomSentinel
+        let rows = messages.map { message in
+            AppKitVirtualizedListRow(
+                id: message.id,
+                renderKey: MessageRowRenderKey(
+                    message: message,
+                    isLatestMessage: message.id == latestMessageID,
+                    oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message),
+                    mutationSessionID: owner,
+                    isSessionStreaming: message.isUser && isSessionStreaming,
+                    debugMode: !message.isUser && debugMode,
+                    actionPolicy: actionPolicy
+                ),
+                estimatedHeight: message.isUser ? 72 : 160
+            )
         }
-    }
-
-    private var topSentinel: some View {
-        Color.clear.frame(height: 1).id("topSentinel")
-    }
-
-    private var bottomTarget: some View {
-        Color.clear
-            .frame(height: max(1, bottomOcclusion))
-            .id("bottomTarget")
-    }
-
-    // MARK: - Versioned Bottom Sentinel
-
-    /// Bottom scroll target. On macOS 15+, proximity is tracked via `.onScrollGeometryChange`
-    /// with hysteresis on the ScrollView rather than `.onScrollVisibilityChange`.
-    @ViewBuilder
-    private var versionedBottomSentinel: some View {
-        if #available(macOS 15.0, *) {
-            Color.clear
-                .frame(height: 1)
-                .id("bottomSentinel")
-        } else {
-            Color.clear
-                .frame(height: 1)
-                .id("bottomSentinel")
-                .onAppear {
-                    isNearBottom = true
+        return AppKitVirtualizedListView(
+            resetToken: refreshToken,
+            rows: rows,
+            contentInsets: NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16),
+            rowSpacing: 20,
+            bottomPadding: max(0, bottomOcclusion),
+            observesDynamicHeight: true,
+            pinToBottom: autoScrollEnabled,
+            scrollToBottomToken: scrollToBottomToken,
+            scrollToBottomAnimated: scrollToBottomAnimated,
+            onScrollGeometryChanged: { contentHeight, visibleMaxY in
+                let zone = ChatTranscriptNearBottomZone.classify(
+                    contentHeight: contentHeight,
+                    visibleMaxY: visibleMaxY
+                )
+                let next = zone.updatedNearBottom(current: isNearBottom)
+                if next != isNearBottom {
+                    isNearBottom = next
                 }
-                .onDisappear {
-                    isNearBottom = false
-                }
+            },
+            onUserWheelInteraction: {
+                scrollWorkGate.cancel()
+                didChatChange = false
+                setAutoScrollEnabled(false)
+            }
+        ) { _, key in
+            AnyView(
+                MessageBubble(
+                    message: key.message,
+                    viewModel: viewModel,
+                    isLatestMessage: key.isLatestMessage,
+                    actionPolicy: key.actionPolicy,
+                    oracleElapsedSeconds: key.oracleElapsedSeconds,
+                    mutationSessionID: key.mutationSessionID,
+                    isSessionStreaming: key.isSessionStreaming,
+                    debugMode: key.debugMode
+                )
+                .equatable()
+            )
         }
     }
 
@@ -399,36 +339,22 @@ struct ChatMessagesView: View {
         self.pinnedOverrideSessionID = nil
     }
 
-    /// Scrolls to the "bottomTarget" with an animation.
-    private func scrollToBottom(_ proxy: ScrollViewProxy, _ didChange: Bool, _ animate: Bool = true) {
-        let delay = didChange ? 0 : 0.2
-
-        // Schedule the scroll call with a short delay.
-        if animate {
-            scrollWorkGate.schedule(after: delay) {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo("bottomSentinel", anchor: .bottom)
-                }
-            }
-        } else {
-            scrollWorkGate.schedule(after: delay) {
-                proxy.scrollTo("bottomSentinel", anchor: .bottom)
-            }
+    /// Scrolls to the bottom of the AppKit transcript.
+    private func scrollToBottom(_ didChange: Bool, _ animate: Bool = true) {
+        let delay = didChange ? 0 : 0.12
+        scrollWorkGate.schedule(after: delay) {
+            scrollToBottomAnimated = animate
+            scrollToBottomToken &+= 1
         }
     }
 
     /// Handles taps on the bottom button, scrolling to bottom and enabling auto-scroll.
-    private func handleBottomButtonTap(proxy: ScrollViewProxy) {
-        scrollToBottom(proxy, true)
+    private func handleBottomButtonTap() {
+        scrollToBottom(true)
         setAutoScrollEnabled(true)
     }
 
-    /// Prevents `autoScrollEnabled` from being set to `true` on older macOS versions.
     private func setAutoScrollEnabled(_ newValue: Bool) {
-        if supportsAutoScroll {
-            autoScrollEnabled = newValue && isRenderedSessionStreaming
-        } else {
-            autoScrollEnabled = false
-        }
+        autoScrollEnabled = newValue && isRenderedSessionStreaming
     }
 }

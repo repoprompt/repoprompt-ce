@@ -504,17 +504,34 @@ struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
                     : "Codemap-only files appear in this subtab."
             )
         } else {
-            ScrollView(.vertical, showsIndicators: true) {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(activeRows) { row in
-                        selectedFileCard(row)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 4)
-                .padding(.bottom, 20)
+            let canMutate = canMutateCurrentModel
+            let virtualRows = activeRows.map { row in
+                AppKitVirtualizedListRow(
+                    id: row.id,
+                    renderKey: SelectedFileRowRenderKey(
+                        row: row,
+                        canRemove: canMutate && row.canRemove,
+                        canMutate: canMutate
+                    ),
+                    estimatedHeight: 54
+                )
+            }
+            AppKitVirtualizedListView(
+                resetToken: detailStore.filesSubtab,
+                rows: virtualRows,
+                contentInsets: NSEdgeInsets(top: 0, left: 0, bottom: 20, right: 4),
+                rowSpacing: 8,
+                observesDynamicHeight: false
+            ) { _, key in
+                AnyView(selectedFileCard(key.row))
             }
         }
+    }
+
+    private struct SelectedFileRowRenderKey: Equatable {
+        let row: AgentContextExportRow
+        let canRemove: Bool
+        let canMutate: Bool
     }
 
     private func selectedFileCard(_ row: AgentContextExportRow) -> some View {
