@@ -470,6 +470,9 @@ package actor CodeMapRootManifestStore {
     /// once the store outgrows the decoded LRU budget every scan would otherwise re-decode the
     /// whole store. Entries live until explicit invalidation or a complete scan stops observing them.
     private var manifestScanSummaries: [ManifestCacheLocation: ManifestScanSummary] = [:]
+    /// Checksum-verified cache of corrupt leaves observed during scans so repeated pre-publish,
+    /// post-publish, and maintenance scans do not re-decode unchanged corrupt manifests.
+    private var corruptManifestScanEntries: [ManifestCacheLocation: ManifestCorruptScanEntry] = [:]
     #if DEBUG
         private var debugScanDecodeCount = 0
     #endif
@@ -1807,7 +1810,10 @@ package actor CodeMapRootManifestStore {
             guard scanAuthorityIsCurrent(layout: layout, scan: terminalScan),
                   !terminalScan.accounting.hasMore,
                   terminalScan.accounting.manifestCount <= policy.maximumManifestCount,
-                  terminalScan.accounting.manifestByteCount <= policy.maximumStoreByteCount
+                  terminalScan.accounting.manifestByteCount <= policy.maximumStoreByteCount,
+                  terminalScan.corruptCount == 0,
+                  terminalScan.accounting.temporaryCount == 0,
+                  terminalScan.accounting.quarantineCount <= policy.maximumQuarantineCount
             else {
                 throw CodeMapRootManifestStoreError.insecureDirectory
             }
@@ -2224,6 +2230,7 @@ package actor CodeMapRootManifestStore {
                         )
                     )
                 case .corrupt:
+                    let corruptLocation = ManifestCacheLocation(shard: shardName, digest: name)
                     if mutate, try Self.quarantineWithoutHeldDescriptor(
                         manifests: layout.manifests,
                         shard: shard,
@@ -2232,9 +2239,10 @@ package actor CodeMapRootManifestStore {
                         quarantine: layout.quarantine
                     ) {
                         result.quarantinedCorruptCount += 1
-                        removeDecodedManifestCacheEntry(
-                            at: ManifestCacheLocation(shard: shardName, digest: name)
-                        )
+                        removeDecodedManifestCacheEntry(at: corruptLocation)
+                    } else {
+                        result.corruptCount += 1
+                        result.observedCorruptLocations.insert(corruptLocation)
                     }
                 case .insecure:
                     break
@@ -2317,7 +2325,13 @@ package actor CodeMapRootManifestStore {
                 .union(manifestScanSummaries.keys)
                 .subtracting(observedLocations)
             for location in staleLocations {
-                removeDecodedManifestCacheEntry(at: location)
+                manifestScanSummaries.removeValue(forKey: location)
+                evictDecodedManifestSnapshot(at: location)
+            }
+            let staleCorruptLocations = Set(corruptManifestScanEntries.keys)
+                .subtracting(result.observedCorruptLocations)
+            for location in staleCorruptLocations {
+                corruptManifestScanEntries.removeValue(forKey: location)
             }
         }
         result.manifestsMutation = try Self.directoryMutationIdentity(layout.manifests.rawValue)
@@ -2367,31 +2381,62 @@ package actor CodeMapRootManifestStore {
                 // record-count checks below, and `policy` is immutable.
                 return .valid(summary, identity)
             }
+            if let corrupt = corruptManifestScanEntries[cacheLocation],
+               corrupt.identity == identity,
+               corrupt.validatedContentChecksum == validatedContentChecksum
+            {
+                return .corrupt
+            }
             #if DEBUG
                 debugScanDecodeCount += 1
             #endif
-            let snapshot = try CodeMapRootManifestCodec.decodeStored(
-                data,
-                filenameDigest: name,
-                prevalidatedChecksum: true
-            )
+            let snapshot: CodeMapRootManifestSnapshot
+            do {
+                snapshot = try CodeMapRootManifestCodec.decodeStored(
+                    data,
+                    filenameDigest: name,
+                    prevalidatedChecksum: true
+                )
+            } catch let failure as CodeMapRootManifestDecodeFailure {
+                recordCorruptScanEntry(
+                    at: cacheLocation,
+                    identity: identity,
+                    validatedContentChecksum: validatedContentChecksum
+                )
+                throw failure
+            } catch {
+                recordCorruptScanEntry(
+                    at: cacheLocation,
+                    identity: identity,
+                    validatedContentChecksum: validatedContentChecksum
+                )
+                throw error
+            }
             guard snapshot.namespace.shard == shardName,
                   snapshot.records.count <= policy.maximumRecordCountPerManifest
-            else { return .corrupt }
-            cacheDecodedManifest(
-                at: cacheLocation,
+            else {
+                recordCorruptScanEntry(
+                    at: cacheLocation,
+                    identity: identity,
+                    validatedContentChecksum: validatedContentChecksum
+                )
+                return .corrupt
+            }
+            // Quota/accounting scans only need the compact summary; retaining full decoded
+            // snapshots for unrelated workspaces bloats memory and evicts active targets.
+            let summary = ManifestScanSummary(
                 identity: identity,
                 snapshot: snapshot,
                 validatedContentChecksum: validatedContentChecksum
             )
-            return .valid(
-                ManifestScanSummary(
-                    identity: identity,
-                    snapshot: snapshot,
-                    validatedContentChecksum: validatedContentChecksum
-                ),
-                identity
-            )
+            manifestScanSummaries[cacheLocation] = summary
+            corruptManifestScanEntries.removeValue(forKey: cacheLocation)
+            if let cached = decodedManifestCache[cacheLocation],
+               cached.identity != identity || cached.validatedContentChecksum != validatedContentChecksum
+            {
+                evictDecodedManifestSnapshot(at: cacheLocation)
+            }
+            return .valid(summary, identity)
         } catch CodeMapRootManifestStoreError.insecureLeaf {
             return .insecure
         } catch let failure as CodeMapRootManifestDecodeFailure {
@@ -2463,7 +2508,21 @@ package actor CodeMapRootManifestStore {
 
     private func removeDecodedManifestCacheEntry(at location: ManifestCacheLocation) {
         manifestScanSummaries.removeValue(forKey: location)
+        corruptManifestScanEntries.removeValue(forKey: location)
         evictDecodedManifestSnapshot(at: location)
+    }
+
+    private func recordCorruptScanEntry(
+        at location: ManifestCacheLocation,
+        identity: ManifestFileIdentity,
+        validatedContentChecksum: Data
+    ) {
+        manifestScanSummaries.removeValue(forKey: location)
+        evictDecodedManifestSnapshot(at: location)
+        corruptManifestScanEntries[location] = ManifestCorruptScanEntry(
+            identity: identity,
+            validatedContentChecksum: validatedContentChecksum
+        )
     }
 
     private func evictDecodedManifestSnapshot(at location: ManifestCacheLocation) {
@@ -3196,6 +3255,11 @@ private struct ManifestScanSummary {
     }
 }
 
+private struct ManifestCorruptScanEntry {
+    let identity: ManifestFileIdentity
+    let validatedContentChecksum: Data
+}
+
 private enum ManifestInspection {
     case valid(ManifestScanSummary, ManifestFileIdentity)
     case corrupt
@@ -3214,6 +3278,8 @@ private struct ManifestScanResult {
     var recordCount = 0
     var temporaryCount = 0
     var quarantineCount = 0
+    var corruptCount = 0
+    var observedCorruptLocations: Set<ManifestCacheLocation> = []
     var hasMore = false
     var authorityComplete = true
     var observedShards: [String: ManifestDirectoryIdentity] = [:]
