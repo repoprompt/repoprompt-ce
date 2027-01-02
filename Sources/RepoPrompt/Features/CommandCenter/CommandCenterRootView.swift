@@ -371,6 +371,23 @@ private struct CommandCenterDetailNoticesView: View {
     }
 }
 
+private enum CommandCenterConversationRowID: Hashable {
+    case showEarlier
+    case message(UUID)
+    case pendingInteraction
+}
+
+private enum CommandCenterConversationRowKey: Equatable {
+    case showEarlier(isDisabled: Bool)
+    case message(
+        item: AgentChatItem,
+        windowID: Int,
+        currentWorkspaceID: UUID?,
+        currentTabID: UUID?
+    )
+    case pendingInteraction(workspaceID: UUID)
+}
+
 private struct CommandCenterConversationPane: View {
     let conversation: CommandCenterConversationModel
     let hasSelection: Bool
@@ -380,39 +397,46 @@ private struct CommandCenterConversationPane: View {
         if conversation.isLoading {
             ProgressView("Loading selected conversation…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let snapshot = conversation.snapshot {
-            let visibleRows = snapshot.rows.filter { !MCPIntegrationHelper.isRepoPromptAskUserToolName($0.toolName) }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        if snapshot.hasEarlierRows {
+            let rows = buildConversationRows(snapshot: snapshot)
+
+            AppKitVirtualizedListView(
+                resetToken: conversation.selectedID,
+                rows: rows,
+                contentInsets: NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20),
+                rowSpacing: 10,
+                observesDynamicHeight: true,
+                // One jump per selected session, even for saved sessions without a tab.
+                scrollToBottomToken: 1
+            ) { _, key in
+                switch key {
+                case let .showEarlier(isDisabled):
+                    AnyView(
+                        HStack {
                             Button("Show earlier messages") { conversation.showEarlier() }
-                                .disabled(conversation.rowLimit >= 5000)
+                                .disabled(isDisabled)
+                            Spacer(minLength: 0)
                         }
-                        ForEach(visibleRows) { item in
-                            CommandCenterConversationBubbleRow(
-                                item: item,
-                                windowID: snapshot.windowID ?? 0,
-                                currentWorkspaceID: snapshot.windowID == nil ? nil : snapshot.workspaceID,
-                                currentTabID: snapshot.windowID == nil ? nil : snapshot.tabID
-                            )
-                            .equatable()
-                            .id(item.id)
+                    )
+                case let .message(item, rowWindowID, rowWorkspaceID, rowTabID):
+                    AnyView(
+                        CommandCenterConversationBubbleRow(
+                            item: item,
+                            windowID: rowWindowID,
+                            currentWorkspaceID: rowWorkspaceID,
+                            currentTabID: rowTabID
+                        )
+                        .equatable()
+                    )
+                case let .pendingInteraction(workspaceID):
+                    AnyView(
+                        HStack {
+                            Text("This session needs your response.")
+                            Button("Open in workspace") { onOpenInWorkspace(workspaceID) }
+                            Spacer(minLength: 0)
                         }
-                        if snapshot.hasPendingInteraction {
-                            HStack {
-                                Text("This session needs your response.")
-                                Button("Open in workspace") { onOpenInWorkspace(snapshot.workspaceID) }
-                            }
-                            .font(.callout)
-                            .padding(10)
-                        }
-                    }
-                    .padding(20)
-                }
-                .onAppear {
-                    if let id = visibleRows.last?.id {
-                        proxy.scrollTo(id, anchor: .bottom)
-                    }
+                        .font(.callout)
+                        .padding(10)
+                    )
                 }
             }
         } else {
@@ -423,6 +447,46 @@ private struct CommandCenterConversationPane: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func buildConversationRows(
+        snapshot: CommandCenterConversationModel.Snapshot
+    ) -> [AppKitVirtualizedListRow<CommandCenterConversationRowID, CommandCenterConversationRowKey>] {
+        let visibleRows = snapshot.rows.filter { !MCPIntegrationHelper.isRepoPromptAskUserToolName($0.toolName) }
+        let windowID = snapshot.windowID ?? 0
+        let currentWorkspaceID = snapshot.windowID == nil ? nil : snapshot.workspaceID
+        let currentTabID = snapshot.windowID == nil ? nil : snapshot.tabID
+
+        var rows: [AppKitVirtualizedListRow<CommandCenterConversationRowID, CommandCenterConversationRowKey>] = []
+        rows.reserveCapacity(visibleRows.count + 2)
+        if snapshot.hasEarlierRows {
+            rows.append(.init(
+                id: .showEarlier,
+                renderKey: .showEarlier(isDisabled: conversation.rowLimit >= 5000),
+                estimatedHeight: 34,
+                anchorsReadingPosition: false
+            ))
+        }
+        for item in visibleRows {
+            rows.append(.init(
+                id: .message(item.id),
+                renderKey: .message(
+                    item: item,
+                    windowID: windowID,
+                    currentWorkspaceID: currentWorkspaceID,
+                    currentTabID: currentTabID
+                ),
+                estimatedHeight: item.kind == .user ? 72 : 120
+            ))
+        }
+        if snapshot.hasPendingInteraction {
+            rows.append(.init(
+                id: .pendingInteraction,
+                renderKey: .pendingInteraction(workspaceID: snapshot.workspaceID),
+                estimatedHeight: 44
+            ))
+        }
+        return rows
     }
 }
 

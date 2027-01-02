@@ -9,6 +9,7 @@ import RepoPromptFileSystem
 //
 
 import AppKit
+import Observation
 import SwiftUI
 
 // MARK: - Token Usage Indicator
@@ -262,6 +263,38 @@ private extension AIChatMessage {
     }
 }
 
+/// Both the virtual list and the bubble must invalidate reconstructed messages.
+struct MessageBubbleValue: Equatable {
+    let message: AIChatMessage
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.message.matchesBubble(rhs.message)
+    }
+}
+
+/// Rows can be recycled during editing. Forks can also share message IDs.
+@MainActor
+@Observable
+final class MessageEditDrafts {
+    private struct Key: Hashable {
+        let session: UUID
+        let message: UUID
+    }
+
+    private var drafts: [Key: String] = [:]
+
+    subscript(session: UUID?, message: UUID) -> String? {
+        get {
+            guard let session else { return nil }
+            return drafts[Key(session: session, message: message)]
+        }
+        set {
+            guard let session else { return }
+            drafts[Key(session: session, message: message)] = newValue
+        }
+    }
+}
+
 struct MessageBubble: View, Equatable {
     let message: AIChatMessage
     let viewModel: OracleViewModel
@@ -271,6 +304,7 @@ struct MessageBubble: View, Equatable {
     let mutationSessionID: UUID?
     let isSessionStreaming: Bool
     let debugMode: Bool
+    let editDrafts: MessageEditDrafts
     #if DEBUG
         var onBodyEvaluatedForTesting: ((Bool) -> Void)?
     #endif
@@ -284,7 +318,8 @@ struct MessageBubble: View, Equatable {
             && lhs.oracleElapsedSeconds == rhs.oracleElapsedSeconds
             && lhs.isSessionStreaming == rhs.isSessionStreaming
             && lhs.debugMode == rhs.debugMode
-            && lhs.message.matchesBubble(rhs.message)
+            && lhs.editDrafts === rhs.editDrafts
+            && MessageBubbleValue(message: lhs.message) == MessageBubbleValue(message: rhs.message)
     }
 
     // Flags for hover states
@@ -294,9 +329,10 @@ struct MessageBubble: View, Equatable {
     @State private var isHoveringFork = false // Add state for fork button hover
     @State private var isHoveringEdit = false // Add state for edit button hover
 
-    // Edit mode state
-    @State private var isEditingMessage = false
-    @State private var editedText = ""
+    private var editDraft: String? {
+        get { editDrafts[mutationSessionID, message.id] }
+        nonmutating set { editDrafts[mutationSessionID, message.id] = newValue }
+    }
 
     /// For adaptive colors
     @Environment(\.colorScheme) private var colorScheme
@@ -318,18 +354,17 @@ struct MessageBubble: View, Equatable {
     }
 
     private var canSubmitEdit: Bool {
-        mutationSessionID != nil && !isSessionStreaming
-            && !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard let editDraft, !isSessionStreaming else { return false }
+        return !editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func submitEdit() {
-        guard canSubmitEdit, let mutationSessionID else { return }
-        let content = editedText
+        guard canSubmitEdit, let mutationSessionID, let content = editDraft else { return }
         Task {
             if await viewModel.editAndResendMessage(messageId: message.id, newContent: content, in: mutationSessionID),
-               editedText == content
+               editDraft?.utf8.elementsEqual(content.utf8) == true
             {
-                isEditingMessage = false
+                editDraft = nil
             }
         }
     }
@@ -338,20 +373,22 @@ struct MessageBubble: View, Equatable {
         VStack(alignment: .trailing, spacing: 4) {
             // The user bubble content
             Group {
-                if isEditingMessage, mutationSessionID != nil {
+                if editDraft != nil {
                     // Edit mode: show text editor
                     VStack(alignment: .leading, spacing: 8) {
                         ZStack {
-                            TextEditor(text: $editedText)
-                                .font(fontPreset.font)
-                                .frame(minHeight: 60)
-                                .scrollContentBackground(.hidden)
-                                .background(Color.clear)
+                            TextEditor(text: Binding(
+                                get: { editDraft ?? "" },
+                                set: { if editDraft != nil { editDraft = $0 } }
+                            ))
+                            .font(fontPreset.font)
+                            .frame(minHeight: 60)
+                            .scrollContentBackground(.hidden)
+                            .background(Color.clear)
 
                             // Invisible buttons to capture keyboard shortcuts
                             Button("") {
-                                isEditingMessage = false
-                                editedText = message.content
+                                editDraft = nil
                             }
                             .keyboardShortcut(.escape, modifiers: [])
                             .hidden()
@@ -365,8 +402,7 @@ struct MessageBubble: View, Equatable {
                         // Submit and Cancel buttons
                         HStack(spacing: 8) {
                             Button {
-                                isEditingMessage = false
-                                editedText = message.content
+                                editDraft = nil
                             } label: {
                                 HStack(spacing: 4) {
                                     Text("Cancel")
@@ -430,9 +466,7 @@ struct MessageBubble: View, Equatable {
                     if let mutationSessionID {
                         EditButtonOverlay(
                             isHoveringEdit: $isHoveringEdit,
-                            isEditingMessage: $isEditingMessage,
-                            editedText: $editedText,
-                            messageContent: message.content,
+                            startEditing: { editDraft = message.content },
                             isDisabled: isSessionStreaming
                         )
 
@@ -594,16 +628,11 @@ private struct FileAttachmentStrip: View {
 
 private struct EditButtonOverlay: View {
     @Binding var isHoveringEdit: Bool
-    @Binding var isEditingMessage: Bool
-    @Binding var editedText: String
-    let messageContent: String
+    let startEditing: () -> Void
     let isDisabled: Bool
 
     var body: some View {
-        Button(action: {
-            editedText = messageContent
-            isEditingMessage = true
-        }) {
+        Button(action: startEditing) {
             Image(systemName: "pencil")
                 .foregroundColor(isDisabled ? BubbleColors.copyIconNormal.opacity(0.3) : (isHoveringEdit ? BubbleColors.highContrastCopyIconHover : BubbleColors.copyIconNormal))
                 .frame(width: 20, height: 20)

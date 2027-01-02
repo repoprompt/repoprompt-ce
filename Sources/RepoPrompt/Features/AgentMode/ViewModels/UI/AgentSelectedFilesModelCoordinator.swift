@@ -10,12 +10,23 @@ struct AgentSelectedFilesModelIdentity: Equatable, Hashable {
     let filePathDisplay: FilePathDisplay
     let codeMapUsage: CodeMapUsage
 
-    func hasSameMutationRoute(as other: AgentSelectedFilesModelIdentity) -> Bool {
-        exportContextIdentity.tabID == other.exportContextIdentity.tabID
-            && exportContextIdentity.activeAgentSessionID == other.exportContextIdentity.activeAgentSessionID
-            && exportContextIdentity.worktreeBindingFingerprint == other.exportContextIdentity.worktreeBindingFingerprint
-            && filePathDisplay == other.filePathDisplay
-            && codeMapUsage == other.codeMapUsage
+    /// Selection edits can refresh a route without invalidating its mounted rows.
+    struct MutationRoute: Hashable {
+        let tabID: UUID?
+        let sessionID: UUID?
+        let worktree: String
+        let filePathDisplay: FilePathDisplay
+        let codeMapUsage: CodeMapUsage
+    }
+
+    var mutationRoute: MutationRoute {
+        MutationRoute(
+            tabID: exportContextIdentity.tabID,
+            sessionID: exportContextIdentity.activeAgentSessionID,
+            worktree: exportContextIdentity.worktreeBindingFingerprint,
+            filePathDisplay: filePathDisplay,
+            codeMapUsage: codeMapUsage
+        )
     }
 }
 
@@ -221,6 +232,11 @@ final class AgentSelectedFilesModelCoordinator {
         displayedIdentity == identity && model != nil
     }
 
+    /// A retained menu or preview callback must never use another session's model.
+    func displayedModel(for route: AgentSelectedFilesModelIdentity.MutationRoute) -> AgentContextExportModel? {
+        displayedIdentity?.mutationRoute == route ? model : nil
+    }
+
     func completedModelMatches(_ identity: AgentSelectedFilesModelIdentity) -> Bool {
         completedDisplayedModelMatches(identity)
     }
@@ -289,7 +305,7 @@ final class AgentSelectedFilesModelCoordinator {
 
     private func displayedModelCanMutateDuringRefresh(to identity: AgentSelectedFilesModelIdentity) -> Bool {
         guard displayedModelIsMutable, let displayedIdentity else { return false }
-        return displayedIdentity.hasSameMutationRoute(as: identity)
+        return displayedIdentity.mutationRoute == identity.mutationRoute
     }
 
     @ObservationIgnored private var refreshTask: Task<Void, Never>?

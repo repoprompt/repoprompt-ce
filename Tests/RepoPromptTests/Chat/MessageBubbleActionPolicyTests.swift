@@ -82,6 +82,7 @@ final class MessageBubbleInvalidationTests: XCTestCase {
         let message: AIChatMessage
         let onProjection: () -> Void
         let onRender: (Bool) -> Void
+        let drafts = MessageEditDrafts()
 
         var body: some View {
             let _ = onProjection()
@@ -95,6 +96,7 @@ final class MessageBubbleInvalidationTests: XCTestCase {
                 mutationSessionID: nil,
                 isSessionStreaming: false,
                 debugMode: debug,
+                editDrafts: drafts,
                 // Reuse the same probe across projections, just as a production row has stable inputs.
                 onBodyEvaluatedForTesting: onRender
             )
@@ -204,6 +206,7 @@ final class MessageBubbleInvalidationTests: XCTestCase {
         defer { composition.workspaceManager.prepareForWindowClose() }
         let id = UUID()
         let owner = UUID()
+        let drafts = MessageEditDrafts()
         func row(
             user: Bool = true, text: String = "Hello", reasoning: String = "",
             attachment: AIChatFileAttachment? = nil, streaming: Bool = false,
@@ -219,7 +222,8 @@ final class MessageBubbleInvalidationTests: XCTestCase {
                 actionPolicy: .standard,
                 mutationSessionID: session,
                 isSessionStreaming: streaming,
-                debugMode: debug
+                debugMode: debug,
+                editDrafts: drafts
             )
         }
         XCTAssertEqual(row(), row())
@@ -233,6 +237,31 @@ final class MessageBubbleInvalidationTests: XCTestCase {
         let original = AIChatFileAttachment(id: id, thumbnailData: Data([1]), fileName: "image.jpg")
         let replaced = AIChatFileAttachment(id: id, thumbnailData: Data([2]), fileName: "image.jpg")
         XCTAssertNotEqual(row(attachment: original), row(attachment: replaced))
+        let value = MessageBubbleValue(message: row(text: "\u{E9}").message)
+        XCTAssertEqual(value, MessageBubbleValue(message: row(text: "\u{E9}").message))
+        XCTAssertNotEqual(value, MessageBubbleValue(message: row(text: "e\u{301}").message))
+        XCTAssertNotEqual(
+            MessageBubbleValue(message: row(attachment: original).message),
+            MessageBubbleValue(message: row(attachment: replaced).message)
+        )
+    }
+
+    func testRecycledMessageRowsRetainOnlyTheirOwnDraft() {
+        let drafts = MessageEditDrafts()
+        let original = UUID()
+        let fork = UUID()
+        let message = UUID()
+        drafts[original, message] = "Unsent edit"
+        XCTAssertNil(drafts[original, UUID()])
+        XCTAssertNil(drafts[fork, message])
+        drafts[fork, message] = ""
+        drafts[nil, message] = "Read-only"
+        XCTAssertNil(drafts[nil, message])
+        XCTAssertEqual(drafts[original, message], "Unsent edit")
+        XCTAssertEqual(drafts[fork, message], "")
+        drafts[original, message] = nil
+        XCTAssertNil(drafts[original, message])
+        XCTAssertEqual(drafts[fork, message], "")
     }
 
     func testRefusedEditRetainsOriginalMessagesAndRouting() async {
