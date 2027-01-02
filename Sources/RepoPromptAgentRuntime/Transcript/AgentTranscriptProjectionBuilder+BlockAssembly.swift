@@ -676,7 +676,8 @@ extension AgentTranscriptProjectionBuilder {
         _ summary: AgentTranscriptGroupedHistorySummary
     ) -> AgentTranscriptGroupedHistorySummary {
         let placeholderSanitized = placeholderSanitizedGroupedHistorySummaryForPresentation(summary)
-        return retaxedAgentControlGroupedHistorySummaryForPresentation(placeholderSanitized)
+        let retaxed = retaxedAgentControlGroupedHistorySummaryForPresentation(placeholderSanitized)
+        return AgentTranscriptSummaryTextFormatter.sanitizedFrozenSummary(retaxed)
     }
 
     static func placeholderSanitizedGroupedHistorySummaryForPresentation(
