@@ -1,7 +1,9 @@
+import AppKit
 import Observation
 import os
 @testable import RepoPromptApp
 @testable import RepoPromptWorkspaceContext
+import SwiftUI
 import XCTest
 
 @MainActor
@@ -454,6 +456,104 @@ final class AgentContextFileBrowseModelTests: XCTestCase {
         guard case let .known(count) = model.tokenEstimate(for: node) else { return XCTFail("Expected a file estimate") }
         XCTAssertGreaterThan(count, 0)
         XCTAssertEqual(model.tokenEstimate(for: root), .known(count))
+    }
+
+    func testAppKitFileBrowserMountsBoundedNativeCellsWithoutHostingControllersAndRecyclesOnScroll() async throws {
+        let directory = try makeTestDirectory()
+        for index in 0 ..< 100 {
+            let name = String(format: "File%03d.swift", index)
+            try "let value\(index) = \(index)\n".write(
+                to: directory.appendingPathComponent(name),
+                atomically: true,
+                encoding: .utf8
+            )
+        }
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let root = try await store.loadRoot(path: directory.path)
+        let identity = WorkspaceSelectionIdentity(workspaceID: UUID(), tabID: UUID())
+        let model = AgentContextFileBrowseModel(
+            service: AgentContextFileBrowseService(store: store),
+            estimator: AgentContextFileSizeEstimator()
+        ) { paths, _, identity, _ in
+            .init(identity: identity, before: StoredSelection(), after: StoredSelection(selectedPaths: paths), revision: 1)
+        }
+        defer { model.end() }
+        model.updateMutationRouteProof(.init(identity: identity, lookupContext: .visibleWorkspace))
+        await model.begin(
+            target: .init(identity: identity, expectedSelection: StoredSelection()),
+            lookupContext: .visibleWorkspace,
+            exportRows: [],
+            codeMapsGloballyDisabled: false
+        )
+        let rootNode = AgentContextFileBrowseNodeID.root(root.id)
+        model.toggleExpansion(rootNode)
+        try await AsyncTestWait.waitUntil("100-file hierarchy") { model.rows.count >= 100 }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 340),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: AgentContextFileBrowseView(model: model))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+
+        let scrollView = try XCTUnwrap(findView(ofType: AppKitContextBrowseScrollView.self, in: host))
+        let document = scrollView.browseDocumentView
+
+        XCTAssertGreaterThanOrEqual(document.totalRowCount, 100)
+        XCTAssertGreaterThan(document.mountedRowCount, 0)
+        XCTAssertLessThan(
+            document.mountedRowCount, 40,
+            "Pure AppKit file browser must mount only visible rows plus overscan"
+        )
+        XCTAssertEqual(
+            nestedHostingViewCount(in: scrollView), 0,
+            "Pure AppKit file browser cells must not embed NSHostingView instances"
+        )
+
+        let files = model.rows.compactMap { row -> AgentContextFileBrowseFile? in
+            guard case let .file(file, _) = row else { return nil }
+            return file
+        }
+        let lastFile = try XCTUnwrap(files.last)
+        XCTAssertEqual(
+            model.tokenEstimate(for: .file(lastFile.id)), .notRequested,
+            "Offscreen rows must not request token estimates before scrolling into view"
+        )
+
+        // Scroll to the bottom and verify mounted cells stay bounded and newly visible row requests estimate.
+        let bottomY = max(0, document.frame.height - scrollView.contentView.bounds.height)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: bottomY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scrollView.reconcileViewport()
+
+        XCTAssertGreaterThan(document.mountedRowCount, 0)
+        XCTAssertLessThan(
+            document.mountedRowCount, 40,
+            "Scrolling must recycle offscreen native cells instead of accumulating views"
+        )
+        XCTAssertNotEqual(
+            model.tokenEstimate(for: .file(lastFile.id)), .notRequested,
+            "Scrolling to the bottom must trigger rowBecameVisible for newly visible rows"
+        )
+    }
+
+    private func findView<T: NSView>(ofType type: T.Type, in root: NSView) -> T? {
+        if let match = root as? T { return match }
+        for subview in root.subviews {
+            if let match = findView(ofType: type, in: subview) { return match }
+        }
+        return nil
+    }
+
+    private func nestedHostingViewCount(in root: NSView) -> Int {
+        let className = NSStringFromClass(type(of: root))
+        let selfCount = className.contains("NSHostingView") ? 1 : 0
+        return selfCount + root.subviews.reduce(0) { $0 + nestedHostingViewCount(in: $1) }
     }
 
     private func observe(_ read: () -> Void) -> () -> Bool {

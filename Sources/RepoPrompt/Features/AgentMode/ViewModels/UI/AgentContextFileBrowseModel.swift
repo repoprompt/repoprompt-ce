@@ -205,6 +205,10 @@ final class AgentContextFileBrowseModel {
     private var tokenReadinessRevision: UInt64 = 0
     private var rowStatusRevision: UInt64 = 0
 
+    var displayRevision: (token: UInt64, status: UInt64) {
+        (tokenReadinessRevision, rowStatusRevision)
+    }
+
     @ObservationIgnored private let service: AgentContextFileBrowseService
     @ObservationIgnored private let estimator: AgentContextFileSizeEstimator
     @ObservationIgnored private let mutationExecutor: MutationExecutor
