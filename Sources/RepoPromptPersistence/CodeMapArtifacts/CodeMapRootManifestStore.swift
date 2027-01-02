@@ -1796,8 +1796,8 @@ package actor CodeMapRootManifestStore {
     /// The rename, directory fsync, target identity, and canonical readback above already prove a
     /// durable commit. This terminal pass detects unrelated same-UID mutations after the preflight
     /// witness without turning a committed write into an apparent failure. The ordinary path is
-    /// one non-mutating scan whose unchanged leaves reuse the per-file decoded cache; full cleanup
-    /// is entered only when the terminal authority or quota proof is no longer current.
+    /// one non-mutating scan that reuses checksum-verified summaries. Run maintenance when
+    /// authority or quotas change, or when the scan finds files that still need cleanup.
     private func reconcileAfterCommittedPublication(
         layout: ManifestStoreLayout,
         shard: ManifestDirectoryDescriptor,
@@ -2203,17 +2203,17 @@ package actor CodeMapRootManifestStore {
                 guard Self.isCanonicalDigest(name) else { continue }
                 let descriptor = openat(shard.rawValue, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
                 guard descriptor >= 0 else { continue }
-                #if DEBUG
-                    hooks.onManifestScanInspection(name)
-                #endif
-                let inspection = inspectManifestDescriptor(
+                defer { Darwin.close(descriptor) }
+                let inspection = try inspectManifestDescriptor(
                     descriptor,
                     manifests: layout.manifests,
                     shard: shard,
                     shardName: shardName,
                     name: name
                 )
-                Darwin.close(descriptor)
+                #if DEBUG
+                    hooks.onManifestScanInspection(name)
+                #endif
                 switch inspection {
                 case let .valid(summary, identity):
                     result.manifestCount = try Self.adding(result.manifestCount, 1)
@@ -2229,9 +2229,11 @@ package actor CodeMapRootManifestStore {
                             identity: identity
                         )
                     )
-                case .corrupt:
+                case let .corrupt(identity):
                     let corruptLocation = ManifestCacheLocation(shard: shardName, digest: name)
-                    if mutate, try Self.quarantineWithoutHeldDescriptor(
+                    if mutate, try Self.quarantineInspectedManifest(
+                        descriptor,
+                        expected: identity,
                         manifests: layout.manifests,
                         shard: shard,
                         shardName: shardName,
@@ -2345,21 +2347,28 @@ package actor CodeMapRootManifestStore {
         shard: ManifestDirectoryDescriptor,
         shardName: String,
         name: String
-    ) -> ManifestInspection {
+    ) throws -> ManifestInspection {
+        guard Self.directoryIsCurrent(shard, parent: manifests, name: shardName) else {
+            return .insecure
+        }
+        // Propagate read and metadata errors. Only a confirmed format failure
+        // or a policy violation can move a manifest into quarantine.
+        let identity: ManifestFileIdentity
         do {
-            guard Self.directoryIsCurrent(shard, parent: manifests, name: shardName) else {
-                return .insecure
-            }
-            let identity = try Self.validatedFileIdentity(
+            identity = try Self.validatedFileIdentity(
                 descriptor,
                 parent: shard,
                 name: name,
                 expectedMode: Self.fileMode
             )
+        } catch CodeMapRootManifestStoreError.insecureLeaf {
+            return .insecure
+        }
+        do {
             guard identity.size >= 0,
                   identity.size <= off_t(CodeMapRootManifestCodec.maximumEncodedByteCount),
                   UInt64(identity.size) <= policy.maximumManifestByteCount
-            else { return .corrupt }
+            else { return .corrupt(identity) }
             let cacheLocation = ManifestCacheLocation(shard: shardName, digest: name)
             let data = try Self.readExactly(descriptor, byteCount: Int(identity.size))
             guard Self.directoryIsCurrent(shard, parent: manifests, name: shardName),
@@ -2385,7 +2394,7 @@ package actor CodeMapRootManifestStore {
                corrupt.identity == identity,
                corrupt.validatedContentChecksum == validatedContentChecksum
             {
-                return .corrupt
+                return .corrupt(identity)
             }
             #if DEBUG
                 debugScanDecodeCount += 1
@@ -2404,13 +2413,6 @@ package actor CodeMapRootManifestStore {
                     validatedContentChecksum: validatedContentChecksum
                 )
                 throw failure
-            } catch {
-                recordCorruptScanEntry(
-                    at: cacheLocation,
-                    identity: identity,
-                    validatedContentChecksum: validatedContentChecksum
-                )
-                throw error
             }
             guard snapshot.namespace.shard == shardName,
                   snapshot.records.count <= policy.maximumRecordCountPerManifest
@@ -2420,7 +2422,7 @@ package actor CodeMapRootManifestStore {
                     identity: identity,
                     validatedContentChecksum: validatedContentChecksum
                 )
-                return .corrupt
+                return .corrupt(identity)
             }
             // Quota/accounting scans only need the compact summary; retaining full decoded
             // snapshots for unrelated workspaces bloats memory and evicts active targets.
@@ -2446,9 +2448,7 @@ package actor CodeMapRootManifestStore {
                 digest: name,
                 authority: nil
             )
-            return .corrupt
-        } catch {
-            return .corrupt
+            return .corrupt(identity)
         }
     }
 
@@ -2878,17 +2878,22 @@ package actor CodeMapRootManifestStore {
         }
     }
 
-    private static func quarantineWithoutHeldDescriptor(
+    private static func quarantineInspectedManifest(
+        _ descriptor: Int32,
+        expected: ManifestFileIdentity,
         manifests: ManifestDirectoryDescriptor,
         shard: ManifestDirectoryDescriptor,
         shardName: String,
         name: String,
         quarantine: ManifestDirectoryDescriptor
     ) throws -> Bool {
-        guard directoryIsCurrent(shard, parent: manifests, name: shardName),
-              let identity = try fileIdentityAt(parent: shard, name: name),
-              identity.isSecureRegularFile(in: shard.identity.device, expectedMode: fileMode)
-        else { return false }
+        guard directoryIsCurrent(shard, parent: manifests, name: shardName) else {
+            throw CodeMapRootManifestStoreError.insecureDirectory
+        }
+        // Keep the inspected descriptor open and revalidate both the linked
+        // name and the original file identity before touching this path.
+        let identity = try validatedFileIdentity(descriptor, parent: shard, name: name, expectedMode: fileMode)
+        guard identity == expected else { throw CodeMapRootManifestStoreError.insecureLeaf }
         let quarantineName = "\(name).corrupt.\(UUID().uuidString.lowercased())"
         guard renameat(shard.rawValue, name, quarantine.rawValue, quarantineName) == 0 else {
             if errno == ENOENT {
@@ -3262,7 +3267,7 @@ private struct ManifestCorruptScanEntry {
 
 private enum ManifestInspection {
     case valid(ManifestScanSummary, ManifestFileIdentity)
-    case corrupt
+    case corrupt(ManifestFileIdentity)
     case insecure
 }
 

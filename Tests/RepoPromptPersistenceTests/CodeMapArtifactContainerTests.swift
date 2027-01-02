@@ -1059,22 +1059,11 @@ private extension NSLock {
             XCTAssertEqual(decodesAfterSecondScan, decodesAfterFirstScan)
         }
 
-        func testCorruptScanEntryIsNotRedecodedAndPublicationQuarantinesAndPrunesExcessQuarantine() async throws {
+        func testCorruptScanEntryIsNotRedecodedAndPublicationQuarantinesIt() async throws {
             let fixture = try await makeFixture(recordCount: 1)
-            let defaults = CodeMapRootManifestStorePolicy.default
-            let tightQuarantinePolicy = CodeMapRootManifestStorePolicy(
-                maximumRecordCountPerManifest: defaults.maximumRecordCountPerManifest,
-                maximumManifestByteCount: defaults.maximumManifestByteCount,
-                maximumManifestCount: defaults.maximumManifestCount,
-                maximumStoreByteCount: defaults.maximumStoreByteCount,
-                maximumQuarantineCount: 2,
-                maintenanceEntryLimit: defaults.maintenanceEntryLimit,
-                maximumDecodedManifestCacheByteCount: defaults.maximumDecodedManifestCacheByteCount
-            )
-            let store = try CodeMapRootManifestStore(rootURL: fixture.root, policy: tightQuarantinePolicy)
+            let store = fixture.store
 
-            // Seed a checksum-valid but canonically malformed manifest in a separate namespace shard
-            // plus 4 excess files in quarantine (> maximumQuarantineCount == 2).
+            // The malformed manifest alone must trigger maintenance.
             let badNamespace = try CodeMapRootManifestNamespace(
                 repositoryNamespace: fixture.namespace.repositoryNamespace,
                 worktreeIdentity: "wt_" + String(repeating: "d", count: 64),
@@ -1105,17 +1094,10 @@ private extension NSLock {
             try malformed.write(to: badFileURL)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: badFileURL.path)
 
-            let quarantineDir = fixture.root.appendingPathComponent("CodeMapRootManifests/v1/quarantine")
-            for index in 0 ..< 4 {
-                let qFile = quarantineDir.appendingPathComponent("stale-\(index).corrupt")
-                try Data("corrupt-\(index)".utf8).write(to: qFile)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: qFile.path)
-            }
-
             // Repeated non-mutating scans must decode the unchanged corrupt manifest only once.
             let firstAccounting = try await store.accounting()
             XCTAssertEqual(firstAccounting.manifestCount, 0)
-            XCTAssertEqual(firstAccounting.quarantineCount, 4)
+            XCTAssertEqual(firstAccounting.quarantineCount, 0)
             let decodesAfterFirst = await store.scanDecodeCountForTesting()
             XCTAssertEqual(decodesAfterFirst, 1)
 
@@ -1124,25 +1106,96 @@ private extension NSLock {
             let decodesAfterSecond = await store.scanDecodeCountForTesting()
             XCTAssertEqual(decodesAfterSecond, 1, "Unchanged corrupt manifest must not be re-decoded on rescan")
 
-            // Publishing a valid manifest must trigger terminal maintenance that quarantines the
-            // corrupt manifest and prunes quarantine back within `maximumQuarantineCount`.
             let publishResult = try await fixture.publish(using: store)
             XCTAssertEqual(publishResult, .inserted(manifestGeneration: 1))
             XCTAssertFalse(FileManager.default.fileExists(atPath: badFileURL.path))
 
             let afterPublish = try await store.accounting()
             XCTAssertEqual(afterPublish.manifestCount, 1)
-            XCTAssertLessThanOrEqual(afterPublish.quarantineCount, 2)
+            XCTAssertEqual(afterPublish.quarantineCount, 1)
         }
 
-        private func policy(records: Int = 100_000, cacheBytes: UInt64 = 64 * 1024 * 1024) -> CodeMapRootManifestStorePolicy {
+        func testPublicationPrunesExcessQuarantineWithoutOtherCleanup() async throws {
+            let fixture = try await makeFixture()
+            let store = try CodeMapRootManifestStore(rootURL: fixture.root, policy: policy(quarantineLimit: 2))
+            let quarantine = fixture.root.appendingPathComponent("CodeMapRootManifests/v1/quarantine")
+            for index in 0 ..< 4 {
+                let file = quarantine.appendingPathComponent("stale-\(index).corrupt")
+                try Data("corrupt-\(index)".utf8).write(to: file)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            }
+            let before = try await store.accounting()
+            XCTAssertEqual(before.quarantineCount, 4)
+            _ = try await fixture.publish(using: store)
+            let after = try await store.accounting()
+            XCTAssertEqual(after.manifestCount, 1)
+            XCTAssertEqual(after.quarantineCount, 2)
+        }
+
+        func testPublicationCleansAbandonedTemporaryFileWithoutOtherCleanup() async throws {
+            let fixture = try await makeFixture()
+            let shard = fixture.manifestURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: shard, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+            )
+            let temporary = shard.appendingPathComponent(".tmp.abandoned")
+            try Data("incomplete".utf8).write(to: temporary)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+            let before = try await fixture.store.accounting()
+            XCTAssertEqual(before.temporaryCount, 1)
+            _ = try await fixture.publish()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.path))
+            let after = try await fixture.store.accounting()
+            XCTAssertEqual(after.manifestCount, 1)
+            XCTAssertEqual(after.temporaryCount, 0)
+        }
+
+        func testMaintenanceDoesNotQuarantineAValidReplacementAfterInspection() async throws {
+            struct ReplaceAfterInspection: CodeMapRootManifestStoreHooks {
+                let original: URL
+                let replacement: URL
+
+                func onManifestScanInspection(_ name: String) {
+                    guard name == original.lastPathComponent else { return }
+                    XCTAssertEqual(Darwin.rename(replacement.path, original.path), 0)
+                }
+            }
+            let fixture = try await makeFixture(recordCount: 1)
+            _ = try await fixture.publish()
+            let bytes = try Data(contentsOf: fixture.manifestURL)
+            let replacement = fixture.root.appendingPathComponent("valid-replacement")
+            try bytes.write(to: replacement)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: replacement.path)
+            var corrupt = bytes
+            corrupt[corrupt.count - 1] ^= 1
+            try overwriteInPlacePreservingModificationDate(fixture.manifestURL, with: corrupt)
+            let store = try CodeMapRootManifestStore(
+                rootURL: fixture.root,
+                hooks: ReplaceAfterInspection(original: fixture.manifestURL, replacement: replacement)
+            )
+            do {
+                _ = try await store.maintain()
+                XCTFail("Maintenance accepted a replacement for the inspected file")
+            } catch CodeMapRootManifestStoreError.insecureLeaf {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: replacement.path))
+            XCTAssertEqual(try Data(contentsOf: fixture.manifestURL), bytes)
+            let fresh = try await fixture.store.accounting()
+            XCTAssertEqual(fresh.manifestCount, 1)
+            XCTAssertEqual(fresh.quarantineCount, 0)
+        }
+
+        private func policy(
+            records: Int = 100_000,
+            cacheBytes: UInt64 = 64 * 1024 * 1024,
+            quarantineLimit: Int = CodeMapRootManifestStorePolicy.default.maximumQuarantineCount
+        ) -> CodeMapRootManifestStorePolicy {
             let defaults = CodeMapRootManifestStorePolicy.default
             return CodeMapRootManifestStorePolicy(
                 maximumRecordCountPerManifest: records,
                 maximumManifestByteCount: defaults.maximumManifestByteCount,
                 maximumManifestCount: defaults.maximumManifestCount,
                 maximumStoreByteCount: defaults.maximumStoreByteCount,
-                maximumQuarantineCount: defaults.maximumQuarantineCount,
+                maximumQuarantineCount: quarantineLimit,
                 maintenanceEntryLimit: defaults.maintenanceEntryLimit,
                 maximumDecodedManifestCacheByteCount: cacheBytes
             )
