@@ -399,6 +399,7 @@ final class AgentContextFileBrowseModelTests: XCTestCase {
         let (model, root, file) = try await makeBrowser()
         defer { model.end() }
         let rows = model.rows
+        let originalRevision = model.displayRevision.rows
         let fileChanged = observe { _ = model.fileStatus(for: file) }
         let folderChanged = observe { _ = model.containerDisplayMembership(for: root) }
         let tokensChanged = observe { _ = model.tokenEstimate(for: root) }
@@ -412,8 +413,11 @@ final class AgentContextFileBrowseModelTests: XCTestCase {
         XCTAssertEqual(model.containerDisplayMembership(for: root), .all)
 
         let eligibilityChanged = observe { _ = model.fileStatus(for: file) }
+        let previousStatus = model.displayRevision.status
         model.updateMutationRouteProof(nil)
         XCTAssertTrue(eligibilityChanged())
+        XCTAssertNotEqual(model.displayRevision.status, previousStatus, "The AppKit bridge must receive route-only changes")
+        XCTAssertEqual(model.displayRevision.rows, originalRevision, "Refreshing eligibility and badges must reuse the tree")
         XCTAssertEqual(model.fileStatus(for: file).toggleEligibility, .disabled(.routeUnavailable))
     }
 
@@ -459,36 +463,8 @@ final class AgentContextFileBrowseModelTests: XCTestCase {
     }
 
     func testAppKitFileBrowserMountsBoundedNativeCellsWithoutHostingControllersAndRecyclesOnScroll() async throws {
-        let directory = try makeTestDirectory()
-        for index in 0 ..< 100 {
-            let name = String(format: "File%03d.swift", index)
-            try "let value\(index) = \(index)\n".write(
-                to: directory.appendingPathComponent(name),
-                atomically: true,
-                encoding: .utf8
-            )
-        }
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
-        let root = try await store.loadRoot(path: directory.path)
-        let identity = WorkspaceSelectionIdentity(workspaceID: UUID(), tabID: UUID())
-        let model = AgentContextFileBrowseModel(
-            service: AgentContextFileBrowseService(store: store),
-            estimator: AgentContextFileSizeEstimator()
-        ) { paths, _, identity, _ in
-            .init(identity: identity, before: StoredSelection(), after: StoredSelection(selectedPaths: paths), revision: 1)
-        }
+        let (model, root, _) = try await makeBrowser(fileCount: 100)
         defer { model.end() }
-        model.updateMutationRouteProof(.init(identity: identity, lookupContext: .visibleWorkspace))
-        await model.begin(
-            target: .init(identity: identity, expectedSelection: StoredSelection()),
-            lookupContext: .visibleWorkspace,
-            exportRows: [],
-            codeMapsGloballyDisabled: false
-        )
-        let rootNode = AgentContextFileBrowseNodeID.root(root.id)
-        model.toggleExpansion(rootNode)
-        try await AsyncTestWait.waitUntil("100-file hierarchy") { model.rows.count >= 100 }
-
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 380, height: 340),
             styleMask: [.titled],
@@ -525,11 +501,10 @@ final class AgentContextFileBrowseModelTests: XCTestCase {
             "Offscreen rows must not request token estimates before scrolling into view"
         )
 
-        // Scroll to the bottom and verify mounted cells stay bounded and newly visible row requests estimate.
+        // Let the clip notification drive real viewport changes, without a manual reconcile.
         let bottomY = max(0, document.frame.height - scrollView.contentView.bounds.height)
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: bottomY))
         scrollView.reflectScrolledClipView(scrollView.contentView)
-        scrollView.reconcileViewport()
 
         XCTAssertGreaterThan(document.mountedRowCount, 0)
         XCTAssertLessThan(
@@ -540,6 +515,88 @@ final class AgentContextFileBrowseModelTests: XCTestCase {
             model.tokenEstimate(for: .file(lastFile.id)), .notRequested,
             "Scrolling to the bottom must trigger rowBecameVisible for newly visible rows"
         )
+
+        model.toggleExpansion(root)
+        scrollView.update(model: model, isSearchMode: false, fontPreset: .normal)
+        XCTAssertEqual(document.totalRowCount, 1)
+        XCTAssertEqual(document.mountedRowCount, 1, "Use the clamped viewport after collapsing a long tree")
+        XCTAssertEqual(scrollView.contentView.bounds.minY, 0, accuracy: 0.5)
+    }
+
+    func testAppKitFileBrowserKeepsEditorFocusAndRefreshesRouteWithoutRebuildingRows() async throws {
+        let (model, _, file) = try await makeBrowser()
+        defer { model.end() }
+        let identity = try XCTUnwrap(model.capturedIdentity)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 340),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let list = AppKitContextBrowseScrollView()
+        list.frame = NSRect(x: 0, y: 80, width: 380, height: 260)
+        let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 380, height: 80))
+        window.contentView?.addSubview(list)
+        window.contentView?.addSubview(editor)
+        list.layoutSubtreeIfNeeded()
+        func refresh() {
+            list.update(model: model, isSearchMode: false, fontPreset: .normal)
+        }
+        refresh()
+        model.focusPreviousRow()
+        refresh()
+        XCTAssertEqual(model.focusTarget, .row(.file(file.id)))
+        XCTAssertTrue(window.firstResponder === list)
+        let cell = try XCTUnwrap(list.browseDocumentView.subviews.first { $0.toolTip == file.projectedDisplayPath })
+        let checkbox = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSButton }.first { !$0.isHidden })
+        XCTAssertTrue(checkbox.isEnabled)
+
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        let originalRevision = model.displayRevision.rows
+        model.updateMutationRouteProof(nil)
+        refresh()
+        XCTAssertFalse(checkbox.isEnabled)
+        XCTAssertFalse(model.toggleFocusedRow())
+        model.updateMutationRouteProof(.init(identity: identity, lookupContext: .visibleWorkspace))
+        refresh()
+        XCTAssertTrue(checkbox.isEnabled)
+        XCTAssertTrue(window.firstResponder === editor)
+
+        XCTAssertTrue(window.makeFirstResponder(list))
+        let space = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49
+        ))
+        list.keyDown(with: space)
+        XCTAssertTrue(model.pendingMutationIdentities.contains(identity))
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        try await AsyncTestWait.waitUntil("focused file added") { model.pendingMutationIdentities.isEmpty }
+        refresh()
+        XCTAssertEqual(model.heldMode(for: file), .full)
+        XCTAssertEqual(model.displayRevision.rows, originalRevision)
+        XCTAssertTrue(window.firstResponder === editor, "Passive status updates must not steal keystrokes")
+    }
+
+    func testAppKitFileBrowserReleasesPreviousVisibilityAndCannotRemountAfterDismantle() async throws {
+        let (first, _, oldFile) = try await makeBrowser()
+        defer { first.end() }
+        let (second, _, newFile) = try await makeBrowser()
+        defer { second.end() }
+        let list = AppKitContextBrowseScrollView()
+        list.frame = NSRect(x: 0, y: 0, width: 340, height: 200)
+        list.layoutSubtreeIfNeeded()
+        list.update(model: first, isSearchMode: false, fontPreset: .normal)
+        XCTAssertEqual(first.tokenEstimate(for: .file(oldFile.id)), .loading)
+        list.update(model: second, isSearchMode: false, fontPreset: .normal)
+        XCTAssertEqual(first.tokenEstimate(for: .file(oldFile.id)), .notRequested)
+        XCTAssertEqual(second.tokenEstimate(for: .file(newFile.id)), .loading)
+
+        AppKitContextFileBrowseListView.dismantleNSView(list, coordinator: ())
+        list.frame.size.height += 50
+        list.layoutSubtreeIfNeeded()
+        NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: list.contentView)
+        XCTAssertEqual(list.browseDocumentView.mountedRowCount, 0)
+        XCTAssertEqual(second.tokenEstimate(for: .file(newFile.id)), .notRequested)
     }
 
     private func findView<T: NSView>(ofType type: T.Type, in root: NSView) -> T? {
@@ -551,7 +608,7 @@ final class AgentContextFileBrowseModelTests: XCTestCase {
     }
 
     private func nestedHostingViewCount(in root: NSView) -> Int {
-        let className = NSStringFromClass(type(of: root))
+        let className = String(describing: type(of: root))
         let selfCount = className.contains("NSHostingView") ? 1 : 0
         return selfCount + root.subviews.reduce(0) { $0 + nestedHostingViewCount(in: $1) }
     }
@@ -564,9 +621,14 @@ final class AgentContextFileBrowseModelTests: XCTestCase {
         return { changed.withLock { $0 } }
     }
 
-    private func makeBrowser() async throws -> (AgentContextFileBrowseModel, AgentContextFileBrowseNodeID, AgentContextFileBrowseFile) {
+    private func makeBrowser(
+        fileCount: Int = 1
+    ) async throws -> (AgentContextFileBrowseModel, AgentContextFileBrowseNodeID, AgentContextFileBrowseFile) {
         let directory = try makeTestDirectory()
-        try "let value = 42".write(to: directory.appendingPathComponent("File.swift"), atomically: true, encoding: .utf8)
+        for index in 0 ..< fileCount {
+            let name = String(format: "File%03d.swift", index)
+            try "let value = 42".write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
         let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
         let root = try await store.loadRoot(path: directory.path)
         let identity = WorkspaceSelectionIdentity(workspaceID: UUID(), tabID: UUID())

@@ -70,13 +70,8 @@ private enum AppKitContextBrowseBadgeKind: Equatable {
 /// Zero `NSHostingController`, zero SwiftUI `HoverResponder`, zero `AnchorGeometryView`.
 @MainActor
 private final class AppKitContextBrowseRowCellView: NSView {
-    var rowID: AgentContextFileBrowseRow.ID?
-    var trackedVisibleNodeID: AgentContextFileBrowseNodeID?
-    var tracksDisappearance = false
     private var lastRenderKey: AppKitContextBrowseRowRenderKey?
-    private var currentRow: AgentContextFileBrowseRow?
     private var currentDepth = 0
-    private var currentIsFocused = false
     private var currentFontPreset: FontScalePreset = .normal
 
     var onToggleCheckbox: (() -> Void)?
@@ -107,6 +102,7 @@ private final class AppKitContextBrowseRowCellView: NSView {
         checkboxButton.bezelStyle = .inline
         checkboxButton.imagePosition = .imageOnly
         checkboxButton.setButtonType(.momentaryChange)
+        checkboxButton.setAccessibilityRole(.checkBox)
         checkboxButton.target = self
         checkboxButton.action = #selector(handleCheckboxClick)
         addSubview(checkboxButton)
@@ -163,10 +159,12 @@ private final class AppKitContextBrowseRowCellView: NSView {
     }
 
     @objc private func handleCheckboxClick() {
+        focusList()
         onToggleCheckbox?()
     }
 
     @objc private func handleDisclosureClick() {
+        focusList()
         onToggleExpansion?()
     }
 
@@ -180,15 +178,18 @@ private final class AppKitContextBrowseRowCellView: NSView {
             super.mouseDown(with: event)
             return
         }
-        onRowClicked?()
+        guard let onRowClicked else { return }
+        focusList()
+        onRowClicked()
+    }
+
+    private func focusList() {
+        guard let list = enclosingScrollView else { return }
+        window?.makeFirstResponder(list)
     }
 
     func resetForReuse() {
-        rowID = nil
-        trackedVisibleNodeID = nil
-        tracksDisappearance = false
         lastRenderKey = nil
-        currentRow = nil
         onToggleCheckbox = nil
         onToggleExpansion = nil
         onRowClicked = nil
@@ -200,7 +201,6 @@ private final class AppKitContextBrowseRowCellView: NSView {
     }
 
     func configure(
-        row: AgentContextFileBrowseRow,
         renderKey: AppKitContextBrowseRowRenderKey,
         onToggleCheckbox: (() -> Void)?,
         onToggleExpansion: (() -> Void)?,
@@ -209,11 +209,15 @@ private final class AppKitContextBrowseRowCellView: NSView {
         self.onToggleCheckbox = onToggleCheckbox
         self.onToggleExpansion = onToggleExpansion
         self.onRowClicked = onRowClicked
-        currentRow = row
-        rowID = row.id
 
         guard lastRenderKey != renderKey else { return }
         lastRenderKey = renderKey
+        // A pooled search heading can next be used as a regular file or folder.
+        if case .searchHeader = renderKey {
+            titleField.setAccessibilityRole(NSAccessibility.Role(rawValue: "AXHeading"))
+        } else {
+            titleField.setAccessibilityRole(.staticText)
+        }
 
         switch renderKey {
         case let .container(
@@ -234,7 +238,6 @@ private final class AppKitContextBrowseRowCellView: NSView {
             fontPreset
         ):
             currentDepth = depth
-            currentIsFocused = isFocused
             currentFontPreset = fontPreset
             applyFocusHighlight(isFocused)
             toolTip = tooltip
@@ -300,7 +303,6 @@ private final class AppKitContextBrowseRowCellView: NSView {
             fontPreset
         ):
             currentDepth = depth
-            currentIsFocused = isFocused
             currentFontPreset = fontPreset
             applyFocusHighlight(isFocused)
             toolTip = tooltip
@@ -339,6 +341,7 @@ private final class AppKitContextBrowseRowCellView: NSView {
                 badgeField.textColor = badgeKind.nsColor
                 badgeContainer.layer?.backgroundColor = badgeKind.nsColor.withAlphaComponent(0.14).cgColor
             } else {
+                badgeField.stringValue = ""
                 badgeContainer.isHidden = true
             }
 
@@ -346,7 +349,6 @@ private final class AppKitContextBrowseRowCellView: NSView {
 
         case let .searchHeader(text, fontPreset):
             currentDepth = 0
-            currentIsFocused = false
             currentFontPreset = fontPreset
             applyFocusHighlight(false)
             toolTip = nil
@@ -367,7 +369,6 @@ private final class AppKitContextBrowseRowCellView: NSView {
 
         case let .loading(depth, fontPreset):
             currentDepth = depth
-            currentIsFocused = false
             currentFontPreset = fontPreset
             applyFocusHighlight(false)
             toolTip = nil
@@ -384,7 +385,6 @@ private final class AppKitContextBrowseRowCellView: NSView {
 
         case let .emptyContainer(depth, fontPreset):
             currentDepth = depth
-            currentIsFocused = false
             currentFontPreset = fontPreset
             applyFocusHighlight(false)
             toolTip = nil
@@ -440,7 +440,13 @@ private final class AppKitContextBrowseRowCellView: NSView {
         checkboxButton.alphaValue = isDisabled ? 0.4 : 1.0
         checkboxButton.toolTip = tooltip
         checkboxButton.setAccessibilityLabel(label)
-        checkboxButton.setAccessibilityValue(value)
+        let checked = switch state {
+        case .none: 0
+        case .all: 1
+        case .mixed: 2
+        }
+        checkboxButton.setAccessibilityValue(NSNumber(value: checked))
+        checkboxButton.setAccessibilityValueDescription(value)
         checkboxButton.setAccessibilityHelp(hint)
     }
 
@@ -478,14 +484,29 @@ private final class AppKitContextBrowseRowCellView: NSView {
         let height = bounds.height
         guard width > 0, height > 0 else { return }
 
-        let indentX = CGFloat(currentDepth) * 16
+        let indentX = min(CGFloat(currentDepth) * 16, max(0, width - 120))
         let horizontalPad: CGFloat = 7
         let spacing: CGFloat = 8
 
         switch lastRenderKey {
         case .container, .file:
-            var leftX = horizontalPad + indentX
+            // Keep the controls and a readable name in a narrow drawer, even for deep paths.
             let checkboxSize: CGFloat = 20
+            let disclosureWidth: CGFloat = 14
+            let iconSize: CGFloat = 14
+            let leadingWidth = checkboxSize + iconSize + 2 * spacing
+                + (disclosureButton.isHidden ? 0 : disclosureWidth + spacing)
+            let spare = max(0, width - 2 * horizontalPad - leadingWidth - 64)
+            tokenField.sizeToFit()
+            let tokenWidth = min(max(tokenField.frame.width, 18), 80)
+            let hasBadge = disclosureButton.isHidden && !badgeField.stringValue.isEmpty
+            if hasBadge { badgeField.sizeToFit() }
+            let badgeWidth = badgeField.frame.width + 12
+            badgeContainer.isHidden = !hasBadge || badgeWidth + spacing > spare
+            let remaining = spare - (badgeContainer.isHidden ? 0 : badgeWidth + spacing)
+            tokenField.isHidden = tokenWidth + spacing > remaining
+            let maxIndent = remaining - (tokenField.isHidden ? 0 : tokenWidth + spacing)
+            var leftX = horizontalPad + min(indentX, maxIndent)
             checkboxButton.frame = NSRect(
                 x: leftX,
                 y: ((height - checkboxSize) / 2).rounded(.down),
@@ -495,7 +516,6 @@ private final class AppKitContextBrowseRowCellView: NSView {
             leftX += checkboxSize + spacing
 
             if !disclosureButton.isHidden {
-                let disclosureWidth: CGFloat = 14
                 disclosureButton.frame = NSRect(
                     x: leftX,
                     y: ((height - 20) / 2).rounded(.down),
@@ -505,7 +525,6 @@ private final class AppKitContextBrowseRowCellView: NSView {
                 leftX += disclosureWidth + spacing
             }
 
-            let iconSize: CGFloat = 14
             iconView.frame = NSRect(
                 x: leftX,
                 y: ((height - iconSize) / 2).rounded(.down),
@@ -515,21 +534,18 @@ private final class AppKitContextBrowseRowCellView: NSView {
             leftX += iconSize + spacing
 
             var rightX = width - horizontalPad
-            tokenField.sizeToFit()
-            let tokenWidth = min(max(tokenField.frame.width, 18), 80)
-            let tokenHeight = tokenField.frame.height
-            rightX -= tokenWidth
-            tokenField.frame = NSRect(
-                x: rightX,
-                y: ((height - tokenHeight) / 2).rounded(.down),
-                width: tokenWidth,
-                height: tokenHeight
-            )
-            rightX -= spacing
-
+            if !tokenField.isHidden {
+                let tokenHeight = tokenField.frame.height
+                rightX -= tokenWidth
+                tokenField.frame = NSRect(
+                    x: rightX,
+                    y: ((height - tokenHeight) / 2).rounded(.down),
+                    width: tokenWidth,
+                    height: tokenHeight
+                )
+                rightX -= spacing
+            }
             if !badgeContainer.isHidden {
-                badgeField.sizeToFit()
-                let badgeWidth = badgeField.frame.width + 12
                 let badgeHeight = badgeField.frame.height + 3
                 rightX -= badgeWidth
                 badgeContainer.frame = NSRect(
@@ -612,7 +628,9 @@ final class AppKitContextBrowseDocumentView: NSView {
     private var rowIndexByNodeID: [AgentContextFileBrowseNodeID: Int] = [:]
     private var fontPreset: FontScalePreset = .normal
     private var isSearchMode = false
-    private weak var model: AgentContextFileBrowseModel?
+    private(set) weak var model: AgentContextFileBrowseModel?
+    private var rowsRevision: UInt64?
+    private var contentHeight: CGFloat = 0
 
     private var mountedCellsByRowID: [AgentContextFileBrowseRow.ID: AppKitContextBrowseRowCellView] = [:]
     private var cellPool: [AppKitContextBrowseRowCellView] = []
@@ -633,37 +651,44 @@ final class AppKitContextBrowseDocumentView: NSView {
 
     func update(
         model: AgentContextFileBrowseModel,
-        rows: [AgentContextFileBrowseRow],
         isSearchMode: Bool,
-        fontPreset: FontScalePreset,
-        visibleRect: CGRect,
-        viewportWidth: CGFloat
+        fontPreset: FontScalePreset
     ) {
-        self.model = model
-        self.rows = rows
-        self.isSearchMode = isSearchMode
-        self.fontPreset = fontPreset
-
-        guard viewportWidth > 0, visibleRect.height > 0 else {
-            needsReconcileAfterLayout = true
-            return
+        if self.model !== model {
+            detach()
+            self.model = model
         }
+        self.isSearchMode = isSearchMode
 
-        needsReconcileAfterLayout = false
-        rebuildLayoutFrames(viewportWidth: viewportWidth)
-        reconcileVisibleCells(in: visibleRect, viewportWidth: viewportWidth)
+        // Token, selection and keyboard focus updates only affect the mounted rows.
+        let revision = model.displayRevision.rows
+        if revision != rowsRevision || self.fontPreset != fontPreset {
+            rowsRevision = revision
+            rows = model.rows
+            self.fontPreset = fontPreset
+            rebuildLayoutFrames()
+        }
+        reconcileForViewportChange(refreshMountedRows: true)
     }
 
-    func reconcileForViewportChange(visibleRect: CGRect, viewportWidth: CGFloat) {
-        guard viewportWidth > 0, visibleRect.height > 0 else {
+    func reconcileForViewportChange(refreshMountedRows: Bool = false) {
+        guard model != nil, !isReconciling, let clip = enclosingScrollView?.contentView else { return }
+        let size = clip.bounds.size
+        guard size.width > 0, size.height > 0 else {
             needsReconcileAfterLayout = true
             return
         }
-        if needsReconcileAfterLayout || abs(frame.width - viewportWidth) >= 0.5 {
-            needsReconcileAfterLayout = false
-            rebuildLayoutFrames(viewportWidth: viewportWidth)
+        isReconciling = true
+        defer { isReconciling = false }
+        let refresh = refreshMountedRows || needsReconcileAfterLayout
+        needsReconcileAfterLayout = false
+
+        let target = NSSize(width: size.width, height: max(contentHeight, size.height))
+        if frame.size != target {
+            setFrameSize(target)
         }
-        reconcileVisibleCells(in: visibleRect, viewportWidth: viewportWidth)
+        // A shorter tree can clamp the scroll origin synchronously during setFrameSize.
+        reconcileVisibleCells(in: clip.bounds, refreshMountedRows: refresh)
     }
 
     func rowFrame(for nodeID: AgentContextFileBrowseNodeID) -> CGRect? {
@@ -672,10 +697,17 @@ final class AppKitContextBrowseDocumentView: NSView {
         return CGRect(x: 0, y: entry.y, width: frame.width, height: entry.height)
     }
 
-    func unmountAllCells() {
-        for cell in mountedCellsByRowID.values {
-            if cell.tracksDisappearance, let nodeID = cell.trackedVisibleNodeID {
-                model?.rowDisappeared(nodeID)
+    func detach() {
+        let previous = model
+        model = nil
+        rowsRevision = nil
+        rows = []
+        rowFrames = []
+        rowIndexByNodeID = [:]
+        needsReconcileAfterLayout = false
+        for (id, cell) in mountedCellsByRowID {
+            if case let .node(.file(fileID)) = id {
+                previous?.rowDisappeared(.file(fileID))
             }
             cell.removeFromSuperview()
             recycle(cell)
@@ -696,7 +728,7 @@ final class AppKitContextBrowseDocumentView: NSView {
         }
     }
 
-    private func rebuildLayoutFrames(viewportWidth: CGFloat) {
+    private func rebuildLayoutFrames() {
         rowFrames.removeAll(keepingCapacity: true)
         rowFrames.reserveCapacity(rows.count)
         rowIndexByNodeID.removeAll(keepingCapacity: true)
@@ -714,13 +746,7 @@ final class AppKitContextBrowseDocumentView: NSView {
                 y += Self.rowSpacing
             }
         }
-        y += Self.contentInset
-
-        let targetHeight = max(y, enclosingScrollView?.contentView.bounds.height ?? 0)
-        let targetWidth = max(viewportWidth, 0)
-        if abs(frame.width - targetWidth) >= 0.5 || abs(frame.height - targetHeight) >= 0.5 {
-            setFrameSize(NSSize(width: targetWidth, height: targetHeight))
-        }
+        contentHeight = y + Self.contentInset
     }
 
     private func visibleIndexRange(in visibleRect: CGRect) -> Range<Int> {
@@ -755,13 +781,10 @@ final class AppKitContextBrowseDocumentView: NSView {
         return first ..< low
     }
 
-    private func reconcileVisibleCells(in visibleRect: CGRect, viewportWidth: CGFloat) {
-        guard !isReconciling, let model else { return }
-        isReconciling = true
-        defer { isReconciling = false }
-
+    private func reconcileVisibleCells(in visibleRect: CGRect, refreshMountedRows: Bool) {
+        guard let model else { return }
         let range = visibleIndexRange(in: visibleRect)
-        let contentWidth = max(1, viewportWidth - Self.contentInset * 2)
+        let contentWidth = max(1, visibleRect.width - Self.contentInset * 2)
 
         var desiredIDs = Set<AgentContextFileBrowseRow.ID>()
         desiredIDs.reserveCapacity(range.count)
@@ -776,8 +799,8 @@ final class AppKitContextBrowseDocumentView: NSView {
             }
             for id in toRemove {
                 if let cell = mountedCellsByRowID.removeValue(forKey: id) {
-                    if cell.tracksDisappearance, let nodeID = cell.trackedVisibleNodeID {
-                        model.rowDisappeared(nodeID)
+                    if case let .node(.file(fileID)) = id {
+                        model.rowDisappeared(.file(fileID))
                     }
                     cell.removeFromSuperview()
                     recycle(cell)
@@ -790,27 +813,26 @@ final class AppKitContextBrowseDocumentView: NSView {
         for index in range {
             let row = rows[index]
             let rowID = row.id
-            let wasMounted = mountedCellsByRowID[rowID] != nil
+            let mounted = mountedCellsByRowID[rowID]
             let cell: AppKitContextBrowseRowCellView
-            if let existing = mountedCellsByRowID[rowID] {
-                cell = existing
+            if let mounted {
+                cell = mounted
             } else {
                 cell = dequeueCell()
                 mountedCellsByRowID[rowID] = cell
                 addSubview(cell)
             }
 
-            let (renderKey, toggleCheckbox, toggleExpansion, rowClick) = buildRowConfiguration(
-                for: row,
-                model: model
-            )
-            cell.configure(
-                row: row,
-                renderKey: renderKey,
-                onToggleCheckbox: toggleCheckbox,
-                onToggleExpansion: toggleExpansion,
-                onRowClicked: rowClick
-            )
+            // A scroll by a few points should not recreate strings and actions for every row.
+            if mounted == nil || refreshMountedRows {
+                let configuration = buildRowConfiguration(for: row, model: model)
+                cell.configure(
+                    renderKey: configuration.renderKey,
+                    onToggleCheckbox: configuration.onToggleCheckbox,
+                    onToggleExpansion: configuration.onToggleExpansion,
+                    onRowClicked: configuration.onRowClicked
+                )
+            }
 
             let frameEntry = rowFrames[index]
             let targetFrame = CGRect(
@@ -824,19 +846,8 @@ final class AppKitContextBrowseDocumentView: NSView {
                 cell.layoutSubtreeIfNeeded()
             }
 
-            if let nodeID = row.interactiveNodeID {
-                cell.trackedVisibleNodeID = nodeID
-                if case .file = row {
-                    cell.tracksDisappearance = true
-                } else {
-                    cell.tracksDisappearance = false
-                }
-                if !wasMounted {
-                    newlyVisibleNodeIDs.append(nodeID)
-                }
-            } else {
-                cell.trackedVisibleNodeID = nil
-                cell.tracksDisappearance = false
+            if mounted == nil, case let .file(file, _) = row {
+                newlyVisibleNodeIDs.append(.file(file.id))
             }
         }
 
@@ -933,10 +944,9 @@ final class AppKitContextBrowseDocumentView: NSView {
                     _ = model.toggleFile(file)
                 },
                 onToggleExpansion: nil,
-                onRowClicked: { [weak model, weak self] in
+                onRowClicked: { [weak model] in
                     guard let model else { return }
                     model.setFocusTarget(.row(nodeID))
-                    self?.enclosingScrollView?.window?.makeFirstResponder(self?.enclosingScrollView)
                 }
             )
 
@@ -992,6 +1002,11 @@ final class AppKitContextBrowseDocumentView: NSView {
             tokenTooltip: tokenTooltip,
             fontPreset: fontPreset
         )
+        let toggleExpansion = { [weak model] in
+            guard let model else { return }
+            model.setFocusTarget(.row(nodeID))
+            model.toggleExpansion(nodeID)
+        }
         return (
             key,
             onToggleCheckbox: { [weak model] in
@@ -999,17 +1014,8 @@ final class AppKitContextBrowseDocumentView: NSView {
                 model.setFocusTarget(.row(nodeID))
                 _ = model.toggleContainer(nodeID)
             },
-            onToggleExpansion: { [weak model] in
-                guard let model else { return }
-                model.setFocusTarget(.row(nodeID))
-                model.toggleExpansion(nodeID)
-            },
-            onRowClicked: { [weak model, weak self] in
-                guard let model else { return }
-                model.setFocusTarget(.row(nodeID))
-                model.toggleExpansion(nodeID)
-                self?.enclosingScrollView?.window?.makeFirstResponder(self?.enclosingScrollView)
-            }
+            onToggleExpansion: toggleExpansion,
+            onRowClicked: toggleExpansion
         )
     }
 
@@ -1147,10 +1153,10 @@ final class AppKitContextBrowseDocumentView: NSView {
 @MainActor
 final class AppKitContextBrowseScrollView: NSScrollView {
     let browseDocumentView = AppKitContextBrowseDocumentView()
-    weak var model: AgentContextFileBrowseModel?
     private var clipBoundsObserver: NSObjectProtocol?
     private var lastViewportSize: CGSize = .zero
     private var lastFocusedNodeID: AgentContextFileBrowseNodeID?
+    private var previousFocusTarget: AgentContextFileBrowseFocusTarget?
 
     override var acceptsFirstResponder: Bool {
         true
@@ -1195,7 +1201,11 @@ final class AppKitContextBrowseScrollView: NSScrollView {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard let model else {
+        guard let model = browseDocumentView.model else {
+            super.keyDown(with: event)
+            return
+        }
+        if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
             super.keyDown(with: event)
             return
         }
@@ -1222,25 +1232,7 @@ final class AppKitContextBrowseScrollView: NSScrollView {
                 }
             }
         case 49: // space
-            guard case let .row(nodeID) = model.focusTarget else {
-                super.keyDown(with: event)
-                return
-            }
-            switch nodeID {
-            case .root, .folder:
-                if !model.toggleContainer(nodeID) { super.keyDown(with: event) }
-            case .file:
-                if let file = model.rows.lazy.compactMap({ row -> AgentContextFileBrowseFile? in
-                    guard case let .file(file, _) = row, .file(file.id) == nodeID else { return nil }
-                    return file
-                }).first {
-                    if !model.toggleFile(file) { super.keyDown(with: event) }
-                } else {
-                    super.keyDown(with: event)
-                }
-            case .searchRootHeader, .searchDirectoryHeader:
-                super.keyDown(with: event)
-            }
+            if !model.toggleFocusedRow() { super.keyDown(with: event) }
         case 53: // escape
             model.clearQueryOrEnd()
         default:
@@ -1262,24 +1254,44 @@ final class AppKitContextBrowseScrollView: NSScrollView {
         }
     }
 
-    func reconcileViewport() {
-        let viewportWidth = contentView.bounds.width > 0 ? contentView.bounds.width : bounds.width
-        browseDocumentView.reconcileForViewportChange(
-            visibleRect: contentView.bounds,
-            viewportWidth: viewportWidth
-        )
+    func update(model: AgentContextFileBrowseModel, isSearchMode: Bool, fontPreset: FontScalePreset) {
+        if browseDocumentView.model !== model {
+            previousFocusTarget = nil
+            lastFocusedNodeID = nil
+        }
+        browseDocumentView.update(model: model, isSearchMode: isSearchMode, fontPreset: fontPreset)
+        // Only arrow navigation out of Search transfers focus here. A remembered row is
+        // not a request to take first responder back from the composer during a refresh.
+        if previousFocusTarget == .search, case .row = model.focusTarget {
+            window?.makeFirstResponder(self)
+        }
+        previousFocusTarget = model.focusTarget
+        scrollFocusedNodeIfNeeded()
     }
 
-    func scrollFocusedNodeIfNeeded(_ focusTarget: AgentContextFileBrowseFocusTarget?) {
-        guard case let .row(nodeID) = focusTarget else {
+    func detach() {
+        if let clipBoundsObserver {
+            NotificationCenter.default.removeObserver(clipBoundsObserver)
+            self.clipBoundsObserver = nil
+        }
+        browseDocumentView.detach()
+    }
+
+    private func reconcileViewport() {
+        browseDocumentView.reconcileForViewportChange()
+        scrollFocusedNodeIfNeeded()
+    }
+
+    private func scrollFocusedNodeIfNeeded() {
+        guard case let .row(nodeID) = browseDocumentView.model?.focusTarget else {
             lastFocusedNodeID = nil
             return
         }
-        guard lastFocusedNodeID != nodeID else { return }
+        guard lastFocusedNodeID != nodeID, !browseDocumentView.needsReconcileAfterLayout,
+              let targetFrame = browseDocumentView.rowFrame(for: nodeID)
+        else { return }
         lastFocusedNodeID = nodeID
-        guard let targetFrame = browseDocumentView.rowFrame(for: nodeID) else { return }
         browseDocumentView.scrollToVisible(targetFrame)
-        reconcileViewport()
     }
 }
 
@@ -1287,45 +1299,23 @@ final class AppKitContextBrowseScrollView: NSScrollView {
 
 struct AppKitContextFileBrowseListView: NSViewRepresentable {
     let model: AgentContextFileBrowseModel
-    let rows: [AgentContextFileBrowseRow]
+    // Value inputs tell SwiftUI which changes in the shared model need a display pass.
+    let rowsRevision: UInt64
     let isSearchMode: Bool
     let focusTarget: AgentContextFileBrowseFocusTarget?
-    let expandedNodeIDs: Set<AgentContextFileBrowseNodeID>
-    let addMode: AgentContextFileBrowseAddMode
-    let codeMapsGloballyDisabled: Bool
     let tokenRevision: UInt64
     let statusRevision: UInt64
     let fontPreset: FontScalePreset
 
     func makeNSView(context _: Context) -> AppKitContextBrowseScrollView {
-        let scrollView = AppKitContextBrowseScrollView()
-        scrollView.model = model
-        return scrollView
+        AppKitContextBrowseScrollView()
     }
 
     func updateNSView(_ scrollView: AppKitContextBrowseScrollView, context _: Context) {
-        scrollView.model = model
-        let viewportWidth = scrollView.contentView.bounds.width > 0
-            ? scrollView.contentView.bounds.width
-            : scrollView.bounds.width
-        scrollView.browseDocumentView.update(
-            model: model,
-            rows: rows,
-            isSearchMode: isSearchMode,
-            fontPreset: fontPreset,
-            visibleRect: scrollView.contentView.bounds,
-            viewportWidth: viewportWidth
-        )
-        scrollView.scrollFocusedNodeIfNeeded(focusTarget)
-        if case .row = focusTarget,
-           let window = scrollView.window,
-           window.firstResponder !== scrollView
-        {
-            window.makeFirstResponder(scrollView)
-        }
+        scrollView.update(model: model, isSearchMode: isSearchMode, fontPreset: fontPreset)
     }
 
     static func dismantleNSView(_ scrollView: AppKitContextBrowseScrollView, coordinator _: ()) {
-        scrollView.browseDocumentView.unmountAllCells()
+        scrollView.detach()
     }
 }

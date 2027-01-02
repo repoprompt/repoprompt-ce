@@ -229,12 +229,9 @@ struct AgentContextFileBrowseView: View {
         let revisions = model.displayRevision
         return AppKitContextFileBrowseListView(
             model: model,
-            rows: model.rows,
+            rowsRevision: revisions.rows,
             isSearchMode: isSearchMode,
             focusTarget: model.focusTarget,
-            expandedNodeIDs: model.expandedNodeIDs,
-            addMode: model.addMode,
-            codeMapsGloballyDisabled: model.codeMapsGloballyDisabled,
             tokenRevision: revisions.token,
             statusRevision: revisions.status,
             fontPreset: fontPreset
