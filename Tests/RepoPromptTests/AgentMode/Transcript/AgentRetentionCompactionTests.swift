@@ -1008,14 +1008,10 @@ import RepoPromptAgentRuntime
                 return highest
             }
 
-            private static func parseLastDeltaIndex(in text: String, sessionIndex: Int) -> Int? {
-                let utf8 = text.utf8
-                guard utf8.count >= 11 else { return nil }
-                // Each delta is 128 UTF-8 bytes; inspect the final 512 bytes so trailing whitespace
-                // or a partial boundary still captures the most recently committed token in O(1).
-                let startOffset = max(0, utf8.count - 512)
-                let sliceStart = utf8.index(utf8.startIndex, offsetBy: startOffset)
-                let tailBytes = Array(utf8[sliceStart...])
+            static func parseLastDeltaIndex(in text: String, sessionIndex: Int) -> Int? {
+                // Counting UTF-8 or advancing from the start can walk the entire bridged NSTextView
+                // string. Read four deltas from the end so a partial marker can follow a complete one.
+                let tailBytes = Array(text.utf8.suffix(512))
                 let sessionByte = UInt8(ascii: "0") &+ UInt8(sessionIndex)
                 let openBracket = UInt8(ascii: "[")
                 let letterS = UInt8(ascii: "S")
@@ -2192,6 +2188,21 @@ import RepoPromptAgentRuntime
             XCTAssertEqual(session.pendingAssistantDelta, "Successor text")
             XCTAssertEqual(session.runState, .running)
             await harness.teardown()
+        }
+
+        func testHostedInputWitnessReadsTheLastCompleteWatermarkForItsSession() {
+            func read(_ text: String) -> Int? {
+                HostedRenderWitnessRecorder.parseLastDeltaIndex(in: text, sessionIndex: 2)
+            }
+
+            XCTAssertEqual(read("[S2-D0042]"), 42)
+            XCTAssertNil(read("[S2-D0042"))
+            XCTAssertNil(read("[S1-D0042] [S2-D0x43]"))
+            XCTAssertEqual(read("[S2-D0042] [S2-D0043] [S3-D0044] [S2-D0045"), 43)
+
+            let boundary = "[S2-D0042]" + String(repeating: "é", count: 251)
+            XCTAssertEqual(read("prior" + boundary), 42)
+            XCTAssertNil(read(boundary + "x"))
         }
 
         func testDelayedWatermarkCannotScoreAnEarlierTabVisit() {
