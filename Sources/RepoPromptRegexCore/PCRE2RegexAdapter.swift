@@ -2,7 +2,8 @@ import Foundation
 
 package enum RepoPromptSearchRegexRuntime {
     package static var pcre2SearchMatchLimitsEnabled: Bool {
-        let rawValue = ProcessInfo.processInfo.environment["REPOPROMPT_PCRE2_MATCH_LIMITS"]?
+        // getenv, not ProcessInfo: this is read per file, and ProcessInfo copies the whole environment.
+        let rawValue = getenv("REPOPROMPT_PCRE2_MATCH_LIMITS").map { String(cString: $0) }?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
 

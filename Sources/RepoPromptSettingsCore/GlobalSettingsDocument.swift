@@ -1071,17 +1071,22 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         /// Schema-neutral like `notifications`: older readers ignore the key and the
         /// raw-preserving save path keeps it, so it does not raise `requiredSchemaVersion`.
         package var strictConnectionApproval: Bool?
+        /// Executable of the optional `rpce-blood` search engine; absent means the built-in search.
+        /// Schema-neutral for the same reason as `strictConnectionApproval`.
+        package var bloodSearchEnginePath: String?
 
         package init(
             autoStart: Bool? = nil,
             showModelPresets: Bool? = nil,
             temporarilyDisablePresets: Bool? = nil,
-            strictConnectionApproval: Bool? = nil
+            strictConnectionApproval: Bool? = nil,
+            bloodSearchEnginePath: String? = nil
         ) {
             self.autoStart = autoStart
             self.showModelPresets = showModelPresets
             self.temporarilyDisablePresets = temporarilyDisablePresets
             self.strictConnectionApproval = strictConnectionApproval
+            self.bloodSearchEnginePath = bloodSearchEnginePath
         }
     }
 

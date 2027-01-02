@@ -56,6 +56,8 @@ final class AppDomainRuntimeComposition: Sendable {
 
     let oracleConversationStore: DomainOracleConversationStore
     let oracleGroupRuntime: OracleGroupRuntime
+    /// One engine process serves every window's content searches.
+    let bloodSearchEngine = BloodSearchEngine()
     private let defaultRuntime: MCPDomainRuntime
 
     /// A weak receipt index, not host retention or routing authority. Every resolution checks

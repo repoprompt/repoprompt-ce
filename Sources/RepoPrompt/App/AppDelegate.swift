@@ -210,6 +210,11 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         signal(SIGPIPE, SIG_IGN)
 
         AppearanceController.shared.applyFromGlobalSettings()
+        let bloodSetting = GlobalSettingsStore.shared.mcpBloodSearchEnginePath()
+        AppDomainRuntimeComposition.shared.bloodSearchEngine.configure(executablePath: bloodSetting)
+        if bloodSetting != nil {
+            BloodModelsImport.run()
+        }
         (windowStatesManager ?? WindowStatesManager.shared).activationCoordinator.start()
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
             tipHistoryNoticeController = TipHistoryDownloadNoticeController(store: tipHistoryStore)

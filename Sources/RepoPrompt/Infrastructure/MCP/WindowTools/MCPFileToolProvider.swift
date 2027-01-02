@@ -772,6 +772,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                 "workspaceReadinessTimedOut"
             case .workspaceReadinessSuperseded:
                 "workspaceReadinessSuperseded"
+            case .searchEngineUnavailable:
+                "searchEngineUnavailable"
             }
             EditFlowPerf.lifecycleEvent(
                 EditFlowPerf.Lifecycle.Search.providerWorkspaceSearchReturned,
@@ -1080,6 +1082,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             "workspace_readiness_timeout"
         case .workspaceReadinessSuperseded:
             "workspace_readiness_superseded"
+        case .searchEngineUnavailable:
+            "search_engine_unavailable"
         }
         return ToolResultDTOs.SearchResultDTO(
             totalMatches: 0,

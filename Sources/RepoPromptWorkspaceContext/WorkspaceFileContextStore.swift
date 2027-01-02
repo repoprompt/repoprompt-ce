@@ -531,7 +531,10 @@ package actor WorkspaceFileContextStore {
             workspaceStateAuthority = host.workspaceStateAuthority
             worktreeSeedGitService = host.worktreeSeedGitService
             fileSystemFactory = host.fileSystemFactory
-            storeBackedSearchLane = StoreBackedWorkspaceSearchLane(configuration: searchLaneConfiguration)
+            storeBackedSearchLane = StoreBackedWorkspaceSearchLane(
+                configuration: searchLaneConfiguration,
+                candidateFilter: host.searchCandidateFilter
+            )
             self.debugNowNanoseconds = debugNowNanoseconds
             self.unloadTerminationPolicy = unloadTerminationPolicy
             self.startupFeatureFlags = startupFeatureFlags
@@ -620,7 +623,10 @@ package actor WorkspaceFileContextStore {
             workspaceStateAuthority = host.workspaceStateAuthority
             worktreeSeedGitService = host.worktreeSeedGitService
             fileSystemFactory = host.fileSystemFactory
-            storeBackedSearchLane = StoreBackedWorkspaceSearchLane(configuration: searchLaneConfiguration)
+            storeBackedSearchLane = StoreBackedWorkspaceSearchLane(
+                configuration: searchLaneConfiguration,
+                candidateFilter: host.searchCandidateFilter
+            )
             self.unloadTerminationPolicy = unloadTerminationPolicy
             self.startupFeatureFlags = startupFeatureFlags
             self.codemapRuntimeProvider = codemapRuntimeProvider

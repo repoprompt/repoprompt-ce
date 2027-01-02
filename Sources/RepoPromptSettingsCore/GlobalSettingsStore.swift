@@ -1299,6 +1299,16 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         }
     }
 
+    package func mcpBloodSearchEnginePath() -> String? {
+        scalarPreferences.mcp?.bloodSearchEnginePath
+    }
+
+    package func setMCPBloodSearchEnginePath(_ path: String?, commit: Bool = true) {
+        updateMCPScalar(commit: commit) { settings in
+            settings.bloodSearchEnginePath = path
+        }
+    }
+
     package func mcpAutoStart() -> Bool {
         scalarPreferences.mcp?.autoStart ?? false
     }

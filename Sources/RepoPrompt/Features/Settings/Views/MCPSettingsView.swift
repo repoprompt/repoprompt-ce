@@ -66,6 +66,10 @@ struct MCPSettingsView: View {
     @State private var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
     @State private var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
 
+    @State private var isVerifyingSearchEngine = false
+    @State private var searchEngineError: String?
+    @State private var bloodInfo: (path: String, version: String)?
+
     // Inline feedback
     @State private var feedbackMessage: String?
     @State private var feedbackIsError = false
@@ -110,6 +114,8 @@ struct MCPSettingsView: View {
                 Divider()
                 contextBuilderSection
                 Divider()
+                searchEngineSection
+                Divider()
                 quickSetupSection
                 Divider()
                 ChatGPTPluginSettingsView(fontPreset: fontPreset, isReady: vm.isRunning && vm.windowToolsEnabled)
@@ -125,6 +131,7 @@ struct MCPSettingsView: View {
             refreshInstallStatuses()
             updateActiveToolCount()
         }
+        .task { await refreshBloodInfo() }
         .onChange(of: vm.activeToolName) { _, newValue in
             if newValue != nil { didCancelTool = false }
         }
@@ -621,26 +628,148 @@ struct MCPSettingsView: View {
         }
     }
 
+    // MARK: - Blood Backend
+
+    private var bloodSetting: String? {
+        globalSettings.mcpBloodSearchEnginePath()
+    }
+
+    private var bloodSummary: String {
+        if let bloodInfo { return "Version \(bloodInfo.version) · \(bloodInfo.path)" }
+        if isVerifyingSearchEngine { return "Checking…" }
+        return "Unavailable"
+    }
+
+    private var searchEngineSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Blood Backend")
+                .font(fontPreset.subHeadlineBoldFont)
+
+            HStack {
+                Toggle("Use rpce-blood", isOn: Binding(
+                    get: { bloodSetting != nil },
+                    set: { isOn in
+                        if isOn {
+                            enableBlood(setting: BloodSearchEngine.commandName)
+                        } else {
+                            disableBlood()
+                        }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .font(fontPreset.font)
+                Spacer()
+                if isVerifyingSearchEngine {
+                    ProgressView().controlSize(.small)
+                }
+                Button("Choose rpce-blood…") { chooseSearchEngine() }
+                    .buttonStyle(CustomButtonStyle())
+            }
+            .disabled(isVerifyingSearchEngine)
+
+            if bloodSetting != nil {
+                Text(bloodSummary)
+                    .font(fontPreset.captionFont)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let status = BloodModelsImport.status {
+                    Text(status)
+                        .font(fontPreset.captionFont)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let searchEngineError {
+                Text(searchEngineError)
+                    .font(fontPreset.captionFont)
+                    .foregroundColor(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("Uses the rpce-blood on your PATH unless you choose another one. Content search skips files that cannot match, with the same results as the built-in search, and reports an error if the engine fails. Models in ~/.rpce-blood/models.json replace the matching model settings when you turn this on and at each launch.")
+                .font(fontPreset.captionFont)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func chooseSearchEngine() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose the rpce-blood executable"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.resolvesAliases = false
+        guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+        enableBlood(setting: path)
+    }
+
+    /// Turns the backend on only once the engine has answered.
+    private func enableBlood(setting: String) {
+        isVerifyingSearchEngine = true
+        searchEngineError = nil
+        Task {
+            defer { isVerifyingSearchEngine = false }
+            do {
+                let info = try await BloodSearchEngine.verify(setting: setting)
+                bloodInfo = info
+                globalSettings.setMCPBloodSearchEnginePath(setting)
+                AppDomainRuntimeComposition.shared.bloodSearchEngine.configure(executablePath: setting)
+                BloodModelsImport.run()
+                showFeedback("Using rpce-blood \(info.version)")
+            } catch {
+                searchEngineError = error.localizedDescription
+            }
+        }
+    }
+
+    private func disableBlood() {
+        searchEngineError = nil
+        bloodInfo = nil
+        globalSettings.setMCPBloodSearchEnginePath(nil)
+        AppDomainRuntimeComposition.shared.bloodSearchEngine.configure(executablePath: nil)
+    }
+
+    private func refreshBloodInfo() async {
+        guard let setting = bloodSetting else { return }
+        isVerifyingSearchEngine = true
+        defer { isVerifyingSearchEngine = false }
+        do {
+            bloodInfo = try await BloodSearchEngine.verify(setting: setting)
+            searchEngineError = nil
+        } catch {
+            bloodInfo = nil
+            searchEngineError = error.localizedDescription
+        }
+    }
+
     // MARK: - CLI Section
+
+    private var activeCLIName: String {
+        bloodSetting == nil ? MCPIntegrationHelper.cliCommandName : BloodSearchEngine.commandName
+    }
 
     private var cliSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("CLI Tools")
                 .font(fontPreset.subHeadlineBoldFont)
 
-            // RepoPrompt CE CLI
+            // RepoPrompt CE CLI, or rpce-blood while it is the backend
             HStack {
-                cliStatusIcon(for: cliInstallStatus)
+                cliStatusIcon(for: bloodSetting == nil ? cliInstallStatus : bloodInfo == nil ? .notInstalled : .installed)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(MCPIntegrationHelper.cliCommandName)
+                    Text(activeCLIName)
                         .font(.system(size: fontPreset.rawValue, design: .monospaced))
                         .fontWeight(.medium)
-                    Text(cliStatusText(for: cliInstallStatus))
+                    Text(bloodSetting == nil ? cliStatusText(for: cliInstallStatus) : bloodSummary)
                         .font(fontPreset.captionFont)
                         .foregroundColor(.secondary)
                 }
                 Spacer()
-                cliActionButton(for: cliInstallStatus, install: installCLI, uninstall: uninstallCLI)
+                if bloodSetting == nil {
+                    cliActionButton(for: cliInstallStatus, install: installCLI, uninstall: uninstallCLI)
+                }
             }
 
             // claude-rp
@@ -658,7 +787,7 @@ struct MCPSettingsView: View {
                 claudeRPActionButton(for: claudeRPInstallStatus, install: installClaudeRP, uninstall: uninstallClaudeRP)
             }
 
-            Text("\(MCPIntegrationHelper.cliCommandName) lets you run MCP commands from your terminal. \(CLIPathInstaller.claudeRPCommandName) is a Claude Code wrapper that uses RepoPrompt's MCP tools.")
+            Text("\(activeCLIName) lets you run MCP commands from your terminal. \(CLIPathInstaller.claudeRPCommandName) is a Claude Code wrapper that uses RepoPrompt's MCP tools.")
                 .font(fontPreset.captionFont)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

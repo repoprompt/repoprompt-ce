@@ -637,8 +637,10 @@ struct OrderedSearchBatchWindow {
 /// Ripgrep-style asynchronous searcher, fully cancellable.
 package actor FileSearchActor {
     private let contentBudget: HostResourceBudget
-    package init() {
+    private let candidateFilter: WorkspaceSearchCandidateFilter?
+    package init(candidateFilter: WorkspaceSearchCandidateFilter? = nil) {
         contentBudget = .shared
+        self.candidateFilter = candidateFilter
     }
 
     #if DEBUG
@@ -646,6 +648,7 @@ package actor FileSearchActor {
         /// actors always share the process-wide budget; no token inheritance/bypass.
         package init(contentBudgetForTesting: HostResourceBudget) {
             contentBudget = contentBudgetForTesting
+            candidateFilter = nil
         }
     #endif
 
@@ -1336,6 +1339,7 @@ package actor FileSearchActor {
                 linePrefilter: RepoPromptPCRE2Adapter.linePrefilterForAnchoredPattern(pattern, caseInsensitive: caseInsensitive)
             )
             : nil
+        var wasRepaired: Bool?
         let engine: RegexEngine? = try {
             guard isRegex else { return nil }
 
@@ -1343,9 +1347,10 @@ package actor FileSearchActor {
                 pattern: pattern,
                 caseInsensitive: caseInsensitive,
                 wholeWord: wholeWord,
-                wasAutoCorrected: &wasAutoCorrected
+                wasAutoCorrected: &wasRepaired
             )
         }()
+        if wasRepaired == true { wasAutoCorrected = true }
 
         let fuzzyLiteral = !isRegex && fuzzySpaceMatching && pattern.contains(" ")
         let linePlan: LiteralLinePlan? = {
@@ -1382,8 +1387,23 @@ package actor FileSearchActor {
             regexTraits: regexTraits,
             contentFreshnessPolicy: contentFreshnessPolicy
         )
-        let entries = files
-            .sorted { $0.fullPath < $1.fullPath }
+        var orderedFiles = files.sorted { $0.fullPath < $1.fullPath }
+        if let candidateFilter, orderedFiles.count >= WorkspaceSearchCandidateFilter.minimumFileCount {
+            // A repaired regex is not the text we were given, so nothing is known to be required.
+            let needles = if !isRegex {
+                WorkspaceSearchCandidateFilter.requiredNeedles(literal: pattern)
+            } else if wasRepaired == true {
+                [String]()
+            } else {
+                WorkspaceSearchCandidateFilter.requiredNeedles(regex: pattern)
+            }
+            if !needles.isEmpty,
+               let kept = try await candidateFilter(paths: orderedFiles.map(\.fullPath), needles: needles)
+            {
+                orderedFiles = kept.map { orderedFiles[$0] }
+            }
+        }
+        let entries = orderedFiles
             .enumerated()
             .map { SearchFileInput(ordinal: $0.offset, file: $0.element) }
         let contentBatchSize = Self.contentScanBatchSize(

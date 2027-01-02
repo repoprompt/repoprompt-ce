@@ -2,9 +2,8 @@ import Foundation
 
 package enum RepoPromptRegexRuntime {
     package static var pcre2JITMode: PCRE2JITMode {
-        pcre2JITMode(
-            from: ProcessInfo.processInfo.environment["REPOPROMPT_PCRE2_JIT"]
-        )
+        // getenv, not ProcessInfo: this is read per file, and ProcessInfo copies the whole environment.
+        pcre2JITMode(from: getenv("REPOPROMPT_PCRE2_JIT").map { String(cString: $0) })
     }
 
     package static func pcre2JITMode(from rawValue: String?) -> PCRE2JITMode {
