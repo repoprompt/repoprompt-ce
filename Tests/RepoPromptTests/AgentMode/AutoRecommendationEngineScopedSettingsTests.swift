@@ -744,6 +744,73 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
         }
     }
 
+    func testContextBuilderRecommendationPrefersGrokBuildOverLegacyCursorAndKeepsLegacyFallback() {
+        let grokOnly = ProviderStatusSnapshot(
+            claudeCodeCLI: .notConfigured,
+            codexCLI: .notConfigured,
+            cursorCLI: .notConfigured,
+            grokBuildCLI: .ready,
+            openAI: .notConfigured
+        )
+        let grokOnlyRec = AutoRecommendationEngine.contextBuilderRecommendation(status: grokOnly)
+        XCTAssertEqual(grokOnlyRec?.recommendedAgent, .grokBuild)
+        XCTAssertEqual(grokOnlyRec?.recommendedModel, .defaultModel)
+
+        let both = ProviderStatusSnapshot(
+            claudeCodeCLI: .notConfigured,
+            codexCLI: .notConfigured,
+            cursorCLI: .ready,
+            grokBuildCLI: .ready,
+            openAI: .notConfigured
+        )
+        XCTAssertEqual(
+            AutoRecommendationEngine.contextBuilderRecommendation(status: both)?.recommendedAgent,
+            .grokBuild
+        )
+
+        let legacyCursorOnly = ProviderStatusSnapshot(
+            claudeCodeCLI: .notConfigured,
+            codexCLI: .notConfigured,
+            cursorCLI: .ready,
+            grokBuildCLI: .notConfigured,
+            openAI: .notConfigured
+        )
+        let legacyRec = AutoRecommendationEngine.contextBuilderRecommendation(status: legacyCursorOnly)
+        XCTAssertEqual(legacyRec?.recommendedAgent, .cursor)
+        XCTAssertEqual(legacyRec?.recommendedModel, .cursorComposer2)
+        XCTAssertTrue(legacyRec?.upgradeHint?.contains("Grok Build") == true)
+    }
+
+    func testDisconnectedLegacyCursorDoesNotCountAsUnconfiguredCLIProviderAndRolesPreferGrokBuild() {
+        let allModern: [AgentProviderKind] = [.codexExec, .claudeCode, .openCode, .grokBuild, .antigravity]
+        XCTAssertFalse(AgentModelCatalog.hasUnconfiguredSupportedCLIProviders(availableAgents: allModern))
+        XCTAssertTrue(
+            AgentModelCatalog.hasUnconfiguredSupportedCLIProviders(
+                availableAgents: [.codexExec, .claudeCode, .openCode, .antigravity]
+            )
+        )
+
+        let bothAvailable = AgentModelCatalog.AvailabilityContext(
+            claudeCodeAvailable: false,
+            codexAvailable: false,
+            openCodeAvailable: false,
+            cursorAvailable: true,
+            grokBuildAvailable: true
+        )
+        for kind in [
+            AgentModelCatalog.TaskLabelKind.explore,
+            .engineer,
+            .pair,
+            .design
+        ] {
+            XCTAssertEqual(
+                AgentModelCatalog.resolveTaskLabelKind(kind, availability: bothAvailable)?.agent,
+                .grokBuild,
+                "Expected \(kind) to prefer Grok Build over legacy Cursor"
+            )
+        }
+    }
+
     private func recommendedOpenAIModelRaw(from engine: AutoRecommendationEngine) throws -> String {
         let recommendations = engine.computeRecommendations(
             for: AgentModelsOperationIdentity(sourceWorkspaceID: UUID(), scope: .global),

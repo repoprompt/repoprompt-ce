@@ -332,6 +332,83 @@ final class GrokBuildACPAgentProviderTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testMissingCLIGuidancePreservesWrappedDiscoveryDiagnostics() {
+        let path = "/tmp/Grok Build/bin/agent"
+        let cursor = CursorACPLaunchResolutionError.noValidLaunchCandidate("cursor-agent", [path], .enrichedFallback)
+        let grok = GrokBuildACPLaunchResolutionError.noValidLaunchCandidate("grok", [path], .enrichedFallback)
+        let cursorMessage = APISettingsViewModel.friendlyCursorMessage(
+            for: AIProviderError.invalidConfiguration(detail: cursor.localizedDescription)
+        )
+        let grokMessage = APISettingsViewModel.friendlyGrokBuildMessage(
+            for: AIProviderError.invalidConfiguration(detail: grok.localizedDescription)
+        )
+        for message in [cursorMessage, grokMessage] {
+            XCTAssertTrue(message.contains("cursor-agent update --channel grok"), message)
+            XCTAssertTrue(message.contains("fallback PATH"), message)
+            XCTAssertTrue(message.contains(path), message)
+            XCTAssertFalse(message.contains("Grok Build was detected"), message)
+        }
+        let unsafe = CursorACPLaunchResolutionError.unsafeConfiguredCommand(path)
+        XCTAssertEqual(
+            APISettingsViewModel.friendlyCursorMessage(
+                for: AIProviderError.invalidConfiguration(detail: unsafe.localizedDescription)
+            ),
+            unsafe.localizedDescription
+        )
+    }
+
+    @MainActor
+    func testUnifiedBuildGuidanceKeepsStaleShellPathWarning() {
+        let detected = CursorACPLaunchResolutionError.unifiedGrokBuildCLI("/tmp/agent")
+        let wrapped = CursorACPLaunchResolutionError.noValidLaunchCandidate(
+            "cursor-agent", [detected.localizedDescription], .previousCapturedFallback
+        )
+        let message = APISettingsViewModel.friendlyCursorMessage(
+            for: AIProviderError.invalidConfiguration(detail: wrapped.localizedDescription)
+        )
+        XCTAssertTrue(message.contains("Grok Build was detected"), message)
+        XCTAssertTrue(message.contains("PATH may be stale"), message)
+        XCTAssertFalse(message.contains("Tried:"), message)
+    }
+
+    @MainActor
+    func testFriendlyCursorAndGrokBuildMessagesExplainRebrandAndMigration() {
+        let wrappedUnified = AIProviderError.invalidConfiguration(
+            detail: "Cursor Agent CLI was not found as a valid executable regular file for `cursor-agent`. Tried: /Users/me/.local/bin/agent: Cursor CLI has been rebranded and unified into Grok Build (found /Users/me/.grok/downloads/agent-host-2.0.31-macos-aarch64)."
+        )
+        let cursorUnifiedMessage = APISettingsViewModel.friendlyCursorMessage(for: wrappedUnified)
+        XCTAssertTrue(cursorUnifiedMessage.contains("Grok Build"), cursorUnifiedMessage)
+        XCTAssertTrue(cursorUnifiedMessage.contains("Cursor and xAI accounts"), cursorUnifiedMessage)
+        XCTAssertFalse(cursorUnifiedMessage.contains("Tried:"), cursorUnifiedMessage)
+
+        let missingCursor = NSError(
+            domain: "CursorConnect",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "command not found"]
+        )
+        let cursorMissingMessage = APISettingsViewModel.friendlyCursorMessage(for: missingCursor)
+        XCTAssertTrue(cursorMissingMessage.contains("Grok Build"), cursorMissingMessage)
+        XCTAssertTrue(cursorMissingMessage.contains("cursor-agent update --channel grok"), cursorMissingMessage)
+
+        let missingGrok = NSError(
+            domain: "GrokBuildConnect",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "command not found"]
+        )
+        let grokMissingMessage = APISettingsViewModel.friendlyGrokBuildMessage(for: missingGrok)
+        XCTAssertTrue(grokMissingMessage.contains("formerly Cursor CLI"), grokMissingMessage)
+        XCTAssertTrue(grokMissingMessage.contains("cursor-agent update --channel grok"), grokMissingMessage)
+
+        let unauthorizedGrok = NSError(
+            domain: "GrokBuildConnect",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "not authenticated"]
+        )
+        let grokAuthMessage = APISettingsViewModel.friendlyGrokBuildMessage(for: unauthorizedGrok)
+        XCTAssertTrue(grokAuthMessage.contains("Cursor or xAI accounts"), grokAuthMessage)
+    }
+
     // MARK: - ACPDirectSessionModelProvider
 
     func testSessionModelStateParsesIntoDiscoveredModels() throws {

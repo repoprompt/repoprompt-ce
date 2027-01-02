@@ -709,7 +709,7 @@ struct AgentModeGeneralSettingsView: View {
             if apiSettingsVM.antigravitySetupStatus == .installed {
                 return "Google Antigravity is installed. Open CLI Providers to check sign-in."
             }
-            return "Connect a CLI agent (Claude Code, Codex, OpenCode, Cursor) to run anything in Agent Mode."
+            return "Connect a CLI agent (Claude Code, Codex, OpenCode, Grok Build) to run anything in Agent Mode."
         }
         return "\(connected) of \(total) CLI providers connected. Manage auth, installs, and models in CLI Providers."
     }
@@ -717,7 +717,7 @@ struct AgentModeGeneralSettingsView: View {
     /// Compact horizontal strip of per-provider status "lights". Uses the same
     /// green-dot / dim-dot vocabulary as `CLIProvidersSettingsView.connectionBadge`.
     private var cliStatusProviders: [AgentProviderBindingID] {
-        AgentProviderBindingID.allCases
+        AgentProviderBindingID.allCases.filter { $0 != .cursor || apiSettingsVM.isCursorConnected }
     }
 
     private var providerStatusStrip: some View {

@@ -9,7 +9,10 @@ private func recommendationProviderStatusGrid(_ status: ProviderStatusSnapshot) 
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
             recommendationProviderStatusRow("Claude Code", status: status.claudeCodeCLI)
             recommendationProviderStatusRow("Codex CLI", status: status.codexCLI)
-            recommendationProviderStatusRow("Cursor CLI", status: status.cursorCLI)
+            recommendationProviderStatusRow("Grok Build (formerly Cursor)", status: status.grokBuildCLI)
+            if status.cursorCLI != .notConfigured {
+                recommendationProviderStatusRow("Cursor CLI (Legacy)", status: status.cursorCLI)
+            }
             recommendationProviderStatusRow("Google Antigravity", status: status.antigravityCLI)
             recommendationProviderStatusRow("OpenAI API", status: status.openAI)
         }
@@ -665,6 +668,17 @@ private struct RecommendationProviderFilterPopover: View {
         viewModel.enabledRecommendationProviders == Set(RecommendationProviderKind.allCases)
     }
 
+    private func providerLabel(for provider: RecommendationProviderKind) -> String {
+        switch provider {
+        case .grokBuild:
+            "Grok Build (formerly Cursor)"
+        case .cursor:
+            "Cursor CLI (Legacy)"
+        default:
+            provider.displayName
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
@@ -679,7 +693,7 @@ private struct RecommendationProviderFilterPopover: View {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(RecommendationProviderKind.allCases) { provider in
                     Toggle(
-                        provider.displayName,
+                        providerLabel(for: provider),
                         isOn: Binding(
                             get: { viewModel.isRecommendationProviderEnabled(provider) },
                             set: { _ in viewModel.toggleRecommendationProvider(provider) }

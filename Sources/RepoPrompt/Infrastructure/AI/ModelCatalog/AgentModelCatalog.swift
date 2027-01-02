@@ -239,7 +239,6 @@ enum AgentModelCatalog {
         .codexExec,
         .claudeCode,
         .openCode,
-        .cursor,
         .grokBuild,
         .antigravity
     ]

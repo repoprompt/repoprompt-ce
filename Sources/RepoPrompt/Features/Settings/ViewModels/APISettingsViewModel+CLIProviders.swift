@@ -2,6 +2,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptFoundation
 import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
@@ -1227,10 +1228,25 @@ extension APISettingsViewModel {
     }
 
     func friendlyCursorMessage(for error: Error) -> String {
+        Self.friendlyCursorMessage(for: error)
+    }
+
+    private static func unifiedCursorMessage(_ detail: String) -> String? {
+        guard detail.contains(CursorACPLaunchResolutionError.unifiedMarker) else { return nil }
+        let guidance = "Grok Build was detected. Connect Grok Build in Settings → CLI Providers. It supports Cursor and xAI accounts."
+        for source in [ShellEnvironmentSource.enrichedFallback, .previousCapturedFallback] {
+            if let hint = AgentCLILaunchDiagnostics.fallbackEnvironmentHint(for: source), detail.contains(hint) {
+                return "\(guidance) \(hint)"
+            }
+        }
+        return guidance
+    }
+
+    static func friendlyCursorMessage(for error: Error) -> String {
         if let providerError = error as? AIProviderError {
             switch providerError {
             case let .invalidConfiguration(detail):
-                return detail
+                return unifiedCursorMessage(detail) ?? detail
             case let .apiError(source):
                 return source?.localizedDescription ?? "Unknown Cursor Agent CLI error"
             default:
@@ -1239,17 +1255,19 @@ extension APISettingsViewModel {
         }
         let message = error.localizedDescription
         let lowered = message.lowercased()
+        if let guidance = unifiedCursorMessage(message) { return guidance }
+        if error is CursorACPLaunchResolutionError { return message }
         if lowered.contains("not installed") || lowered.contains("no such file") || lowered.contains("command not found") || lowered.contains("not found") {
-            return "Cursor Agent CLI ACP server was not found. Install Cursor Agent CLI and ensure `cursor-agent acp` or the verified `agent acp` entrypoint is available."
+            return "Cursor CLI was not found. \(CursorACPLaunchResolutionError.setupGuidance)"
         }
         if lowered.contains("permission denied") {
             return "Permission denied. Ensure the Cursor `cursor-agent` or `agent` executable is accessible."
         }
         if lowered.contains("unauthorized") || lowered.contains("not authenticated") || lowered.contains("login") {
-            return "Cursor Agent CLI is not authenticated. Set `CURSOR_API_KEY`/`CURSOR_AUTH_TOKEN` or complete Cursor login."
+            return "Cursor Agent CLI is not authenticated. Set `CURSOR_API_KEY`/`CURSOR_AUTH_TOKEN` or complete Cursor login. Note: Cursor CLI has rebranded to Grok Build."
         }
         if lowered.contains("does not advertise acp") || lowered.contains("acp support") {
-            return "Installed Cursor Agent CLI does not support ACP mode. Update Cursor Agent CLI and ensure `cursor-agent acp --help` or `agent acp --help` identifies Cursor ACP."
+            return "Installed Cursor Agent CLI does not support legacy Cursor ACP mode. Cursor CLI has been unified into Grok Build — connect Grok Build in Settings → CLI Providers instead."
         }
         return message
     }
@@ -1394,13 +1412,14 @@ extension APISettingsViewModel {
         let message = error.localizedDescription
         let lowered = message.lowercased()
         if lowered.contains("not installed") || lowered.contains("no such file") || lowered.contains("command not found") || lowered.contains("not found") {
-            return "Grok Build CLI was not found. Install it (`npm i -g @xai-official/grok` or https://x.ai/cli/install.sh) and ensure `grok agent stdio` is available."
+            if error is GrokBuildACPLaunchResolutionError { return message }
+            return "Grok Build CLI (formerly Cursor CLI) was not found. \(GrokBuildACPLaunchResolutionError.setupGuidance)"
         }
         if lowered.contains("permission denied") {
             return "Permission denied. Ensure the `grok` executable is accessible."
         }
         if lowered.contains("unauthorized") || lowered.contains("not authenticated") || lowered.contains("login") {
-            return "Grok Build is not authenticated. Run `grok login` or set `XAI_API_KEY`."
+            return "Grok Build is not authenticated. Run `grok login` (works with Cursor or xAI accounts) or set `XAI_API_KEY`."
         }
         if lowered.contains("stdio") {
             return "Installed Grok Build CLI does not advertise the ACP stdio subcommand. Update Grok Build and ensure `grok agent --help` lists `stdio`."

@@ -239,8 +239,8 @@ final class AutoRecommendationEngine {
     static func contextBuilderRecommendation(
         status: ProviderStatusSnapshot
     ) -> ContextBuilderRecommendation? {
-        // Priority: Codex CLI (requires CLI) > Claude Code > Cursor CLI
-        // Cursor is a fallback only; it does not take priority over existing recommended providers.
+        // Priority: Codex CLI (requires CLI) > Claude Code > Grok Build > legacy Cursor CLI
+        // Grok Build / Cursor are fallbacks only; they do not take priority over existing recommended providers.
         // Note: codexExec agent requires Codex CLI specifically, not just OpenAI API key
         if status.codexCLI == .ready {
             let modelRaw = preferredCodexFamilyModelRaw("luna", effort: .low, fallback: .gpt6LunaLow)
@@ -257,12 +257,19 @@ final class AutoRecommendationEngine {
                 rationale: "Claude Code with Sonnet provides strong context building with good balance of speed and quality.",
                 upgradeHint: "For best context building, connect Codex CLI with GPT-6 Luna Low. Requires OpenAI Plus/Pro subscription."
             )
+        } else if status.grokBuildCLI == .ready {
+            return ContextBuilderRecommendation(
+                recommendedAgent: .grokBuild,
+                recommendedModel: .defaultModel,
+                rationale: "Grok Build can handle context building when the preferred Codex or Claude Code providers are not configured.",
+                upgradeHint: "For best context building, connect Codex CLI with GPT-6 Luna Low or Claude Code with Sonnet."
+            )
         } else if status.cursorCLI == .ready {
             return ContextBuilderRecommendation(
                 recommendedAgent: .cursor,
                 recommendedModel: .cursorComposer2,
-                rationale: "Cursor CLI with Composer 2 can handle context building when the preferred Codex or Claude Code providers are not configured.",
-                upgradeHint: "For best context building, connect Codex CLI with GPT-6 Luna Low or Claude Code with Sonnet."
+                rationale: "Cursor CLI (Legacy) with Composer 2 can handle context building when the preferred Codex or Claude Code providers are not configured.",
+                upgradeHint: "Cursor CLI has rebranded to Grok Build. For best context building, connect Codex CLI, Claude Code, or Grok Build."
             )
         }
 

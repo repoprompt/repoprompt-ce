@@ -120,7 +120,7 @@ extension AgentComposerView {
             accentChipLabel(icon: "terminal", title: "Connect CLI Providers")
         }
         .buttonStyle(.plain)
-        .hoverTooltip("Open Settings to connect Claude Code, Codex, OpenCode, or Cursor for Agent Mode")
+        .hoverTooltip("Open Settings to connect Claude Code, Codex, OpenCode, or Grok Build for Agent Mode")
         .fixedSize(horizontal: true, vertical: false)
     }
 

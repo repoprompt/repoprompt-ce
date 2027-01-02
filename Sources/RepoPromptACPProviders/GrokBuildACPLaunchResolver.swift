@@ -43,6 +43,8 @@ package enum GrokBuildACPLaunchResolutionError: Error, Equatable, LocalizedError
     case environmentDiscoveryRequired(String)
     case unsafeApplicationPath(String)
 
+    package static let setupGuidance = "Install the unified CLI from https://docs.grok.com/build/whats-new or migrate from Cursor CLI with `cursor-agent update --channel grok`. Check that `grok agent stdio` is available."
+
     package var errorDescription: String? {
         switch self {
         case .missingConfiguredCommand:
@@ -50,10 +52,10 @@ package enum GrokBuildACPLaunchResolutionError: Error, Equatable, LocalizedError
         case let .unsafeConfiguredCommand(command):
             "Refusing unsafe Grok Build ACP command `\(command)`. Configure the `grok` executable."
         case let .exactPathNotFound(command):
-            "Grok Build CLI was not found as a valid executable regular file for `\(command)`. Install Grok Build (`npm i -g @xai-official/grok` or https://x.ai/cli/install.sh) or configure its absolute path."
+            "Grok Build CLI was not found as a valid executable regular file for `\(command)`. Check the configured path. \(Self.setupGuidance)"
         case let .noValidLaunchCandidate(command, failures, source):
             AgentCLILaunchDiagnostics.appendFallbackEnvironmentHint(
-                to: "Grok Build CLI was not found as a valid executable regular file for `\(command)`. Tried: \(failures.joined(separator: "; "))",
+                to: "Grok Build CLI was not found as a valid executable regular file for `\(command)`. Tried: \(failures.joined(separator: "; ")). \(Self.setupGuidance)",
                 source: source
             )
         case let .environmentDiscoveryRequired(command):

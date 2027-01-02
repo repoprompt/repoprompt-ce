@@ -678,25 +678,28 @@ extension AgentModelCatalog {
                 SelectionCandidate(agent: .customClaudeCompatible, modelRaw: defaultCompatibleBackendModelRaw(for: .customClaudeCompatible)),
                 SelectionCandidate(agent: .codexExec, modelRaw: AgentModel.gpt54MiniMedium.rawValue),
                 SelectionCandidate(agent: .codexExec, modelRaw: AgentModel.codexMini.rawValue),
-                SelectionCandidate(agent: .cursor, modelRaw: AgentModel.cursorAuto.rawValue),
-                SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue)
+                SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue),
+                SelectionCandidate(agent: .cursor, modelRaw: AgentModel.cursorAuto.rawValue)
             ]
         case .engineer:
             [
                 SelectionCandidate(agent: .codexExec, modelRaw: solMedium)
             ] + claudeRoleCandidates(baseModelRaw: AgentModel.claudeSonnet.rawValue) + [
-                SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue)
+                SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue),
+                SelectionCandidate(agent: .cursor, modelRaw: AgentModel.cursorComposer2.rawValue)
             ]
         case .pair:
             [
                 SelectionCandidate(agent: .codexExec, modelRaw: solHigh)
             ] + claudeRoleCandidates(baseModelRaw: AgentModel.claudeOpus.rawValue) + [
-                SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue)
+                SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue),
+                SelectionCandidate(agent: .cursor, modelRaw: AgentModel.cursorComposer2.rawValue)
             ]
         case .design:
             claudeRoleCandidates(baseModelRaw: AgentModel.claudeOpus.rawValue) + [
                 SelectionCandidate(agent: .codexExec, modelRaw: solMedium),
-                SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue)
+                SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue),
+                SelectionCandidate(agent: .cursor, modelRaw: AgentModel.cursorComposer2.rawValue)
             ]
         }
     }
@@ -706,8 +709,7 @@ extension AgentModelCatalog {
             SelectionCandidate(agent: .claudeCode, modelRaw: baseModelRaw),
             SelectionCandidate(agent: .claudeCodeGLM, modelRaw: baseModelRaw),
             SelectionCandidate(agent: .kimiCode, modelRaw: AgentModel.kimiCode.rawValue),
-            SelectionCandidate(agent: .customClaudeCompatible, modelRaw: defaultCompatibleBackendModelRaw(for: .customClaudeCompatible)),
-            SelectionCandidate(agent: .cursor, modelRaw: AgentModel.cursorComposer2.rawValue)
+            SelectionCandidate(agent: .customClaudeCompatible, modelRaw: defaultCompatibleBackendModelRaw(for: .customClaudeCompatible))
         ]
     }
 
