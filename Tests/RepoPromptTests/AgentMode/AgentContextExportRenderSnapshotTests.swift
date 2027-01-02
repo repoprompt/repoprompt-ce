@@ -109,6 +109,44 @@ final class AgentContextExportRenderSnapshotTests: XCTestCase {
         XCTAssertNotNil(coordinator.loadedFileCodemapCountSummary(for: request.identity))
     }
 
+    func testRetainedFileActionsRejectReplacedSessionsButAllowSelectionChanges() async throws {
+        let manager = makePromptManager()
+        let tab = UUID()
+        func request(_ session: UUID) -> AgentSelectedFilesModelRequest {
+            AgentContextExportViewContext(
+                promptManager: manager, selectionCoordinator: nil, currentTabID: tab,
+                activeAgentSessionID: session, worktreeBindingsProvider: nil
+            ).makeModelRequest(flushPendingUI: false)
+        }
+        let original = request(UUID())
+        let replacement = request(UUID())
+        let route = original.identity.mutationRoute
+        let coordinator = AgentSelectedFilesModelCoordinator { request in
+            AgentContextExportModel(
+                source: request.source, lookupContext: .visibleWorkspace, rows: [], totalSelectedDisplayTokens: 0,
+                missingPaths: [], invalidPaths: [], codemapPresentation: .empty
+            )
+        }
+        coordinator.refreshIfNeeded(original)
+        try await AsyncTestWait.waitUntil("original model") { coordinator.completedModelMatches(original.identity) }
+        let updated = AgentSelectedFilesModelIdentity(
+            exportContextIdentity: AgentContextExportIdentity(
+                tabID: route.tabID,
+                selection: StoredSelection(selectedPaths: ["/new.swift"]),
+                activeAgentSessionID: route.sessionID,
+                worktreeBindingFingerprint: route.worktree
+            ),
+            filePathDisplay: original.filePathDisplay,
+            codeMapUsage: original.codeMapUsage
+        )
+        XCTAssertNotEqual(updated, original.identity)
+        XCTAssertNotNil(coordinator.displayedModel(for: updated.mutationRoute))
+        coordinator.refreshIfNeeded(replacement)
+        try await AsyncTestWait.waitUntil("replacement model") { coordinator.completedModelMatches(replacement.identity) }
+        XCTAssertNil(coordinator.displayedModel(for: route))
+        XCTAssertNotNil(coordinator.displayedModel(for: replacement.identity.mutationRoute))
+    }
+
     private func makePromptManager() -> PromptViewModel {
         let fileManager = WorkspaceFilesViewModel()
         let keyManager = KeyManager(

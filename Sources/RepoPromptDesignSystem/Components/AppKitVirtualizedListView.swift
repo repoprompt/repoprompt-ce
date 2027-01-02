@@ -5,17 +5,24 @@ import SwiftUI
 // MARK: - Virtualized Row Descriptor
 
 /// Lightweight row descriptor passed into `AppKitVirtualizedListView`.
-/// `renderKey` controls cell invalidation: mounted visible rows skip SwiftUI body evaluation
-/// completely whenever `renderKey` is unchanged.
+/// An unchanged render key lets the list keep the existing hosted view while its
+/// width and presentation stay the same. SwiftUI still observes changes within the row.
 package struct AppKitVirtualizedListRow<ID: Hashable, RenderKey: Equatable> {
     package let id: ID
     package let renderKey: RenderKey
     package let estimatedHeight: CGFloat
+    package let anchorsReadingPosition: Bool
 
-    package init(id: ID, renderKey: RenderKey, estimatedHeight: CGFloat = 64) {
+    package init(
+        id: ID,
+        renderKey: RenderKey,
+        estimatedHeight: CGFloat = 64,
+        anchorsReadingPosition: Bool = true
+    ) {
         self.id = id
         self.renderKey = renderKey
         self.estimatedHeight = estimatedHeight
+        self.anchorsReadingPosition = anchorsReadingPosition
     }
 }
 
@@ -95,7 +102,7 @@ private final class AppKitVirtualizedListCellView<ID: Hashable, RenderKey: Equat
             configuredWidth = width
             configurationGeneration &+= 1
             let generation = configurationGeneration
-            let rawContent = view()
+            let rawContent = AnyView(view().id(rowID))
             if observesDynamicHeight {
                 hostingController.rootView = AnyView(
                     AppKitVirtualizedHeightObserverView(
@@ -163,6 +170,19 @@ private final class AppKitVirtualizedListCellView<ID: Hashable, RenderKey: Equat
 
 // MARK: - Virtualized Document View
 
+/// Hosted rows have their own SwiftUI roots. Refresh them when inherited presentation changes.
+private struct AppKitListAppearance: Equatable {
+    let preset: FontScalePreset
+    let font: Font?
+    let presented: Bool
+    let scheme: ColorScheme
+    let enabled: Bool
+    let dates: Bool
+    let today: Date?
+    let calendar: Calendar
+    let locale: Locale
+}
+
 @MainActor
 package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: Equatable>: NSView {
     private static var viewportOverscan: CGFloat {
@@ -188,6 +208,20 @@ package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: E
     private var isReconciling = false
     private(set) var needsReconcileAfterLayout = false
     private var lastReportedGeometry: (contentHeight: CGFloat, visibleMaxY: CGFloat)?
+    private var geometryTask: Task<Void, Never>?
+    private var continuationTask: Task<Void, Never>?
+    private var isPinned = false
+    private var pendingJump = false
+    private var pendingReset = false
+    private var lastScrollToken: UInt64 = 0
+    private var listAppearance: AppKitListAppearance?
+    private var viewportHeight: CGFloat = 0
+
+    private enum Anchor {
+        case top
+        case bottom
+        case reading(ID, offset: CGFloat)
+    }
 
     var buildView: ((ID, RenderKey) -> AnyView)?
     var onScrollGeometryChanged: ((CGFloat, CGFloat) -> Void)?
@@ -204,67 +238,128 @@ package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: E
         true
     }
 
-    func update(
+    fileprivate func update(
         resetToken: AnyHashable?,
         rows: [AppKitVirtualizedListRow<ID, RenderKey>],
         contentInsets: NSEdgeInsets,
         rowSpacing: CGFloat,
         bottomPadding: CGFloat,
         observesDynamicHeight: Bool,
-        visibleRect: CGRect,
-        viewportWidth: CGFloat
-    ) -> Bool {
-        let didReset = currentResetToken != resetToken
-        if didReset {
+        appearance: AppKitListAppearance,
+        pinToBottom: Bool,
+        scrollToBottomToken: UInt64
+    ) {
+        let anchor = readingAnchor()
+        if currentResetToken != resetToken {
+            clearContent()
             currentResetToken = resetToken
+            pendingReset = true
+        }
+        if listAppearance != appearance || self.observesDynamicHeight != observesDynamicHeight {
+            listAppearance = appearance
             measuredHeightsByRowID.removeAll(keepingCapacity: true)
-            lastReportedGeometry = nil
-            unmountAllCells()
+            for cell in mountedCellsByRowID.values {
+                cell.lastRenderKey = nil
+            }
         }
         self.rows = rows
         self.contentInsets = contentInsets
         self.rowSpacing = rowSpacing
         self.bottomPadding = bottomPadding
         self.observesDynamicHeight = observesDynamicHeight
-
-        let contentWidth = max(0, viewportWidth - contentInsets.left - contentInsets.right)
-        if contentWidth > 0, abs(measuredWidth - contentWidth) >= 0.5 {
-            measuredWidth = contentWidth
-            measuredHeightsByRowID.removeAll(keepingCapacity: true)
+        isPinned = pinToBottom
+        if scrollToBottomToken != lastScrollToken {
+            lastScrollToken = scrollToBottomToken
+            pendingJump = scrollToBottomToken != 0
         }
-
-        guard viewportWidth > 0, visibleRect.height > 0 else {
-            needsReconcileAfterLayout = true
-            return didReset
-        }
-
-        needsReconcileAfterLayout = false
-        rebuildLayoutFrames(viewportWidth: viewportWidth)
-        reconcileVisibleCells(in: visibleRect, viewportWidth: viewportWidth)
-        reportGeometryIfChanged(visibleRect: visibleRect)
-        return didReset
+        reconcile(rebuild: true, preserving: anchor)
     }
 
-    func reconcileForViewportChange(visibleRect: CGRect, viewportWidth: CGFloat) {
-        guard viewportWidth > 0, visibleRect.height > 0 else {
+    func requestBottom() {
+        pendingJump = true
+        reconcile(rebuild: true)
+    }
+
+    func stopFollowing() {
+        isPinned = false
+        pendingJump = false
+        pendingReset = false
+    }
+
+    func reconcileForViewportChange() {
+        reconcile(rebuild: needsReconcileAfterLayout)
+    }
+
+    private func readingAnchor() -> Anchor? {
+        guard let clip = enclosingScrollView?.contentView else { return nil }
+        var first = visibleIndexRange(in: clip.bounds, overscan: 0).lowerBound
+        if clip.bounds.minY <= 0, rows.first?.anchorsReadingPosition != false { return .top }
+        // A leading paging control can stay visible while older messages are
+        // inserted after it. Anchor the first message below that control.
+        while first < rows.count, !rows[first].anchorsReadingPosition {
+            first += 1
+        }
+        guard first < rowFrames.count, first < rows.count else { return nil }
+        return .reading(rows[first].id, offset: clip.bounds.minY - rowFrames[first].y)
+    }
+
+    private func reconcile(rebuild: Bool, preserving previous: Anchor? = nil) {
+        guard !isReconciling, buildView != nil, let clip = enclosingScrollView?.contentView else { return }
+        let size = clip.bounds.size
+        let contentWidth = size.width - contentInsets.left - contentInsets.right
+        guard contentWidth > 0, size.height > 0 else {
             needsReconcileAfterLayout = true
             return
         }
-        let contentWidth = max(0, viewportWidth - contentInsets.left - contentInsets.right)
-        let widthChanged = contentWidth > 0 && abs(measuredWidth - contentWidth) >= 0.5
+        isReconciling = true
+        defer { isReconciling = false }
+        let anchor: Anchor? = if pendingJump || isPinned {
+            .bottom
+        } else if pendingReset {
+            .top
+        } else {
+            previous ?? readingAnchor()
+        }
+        let widthChanged = abs(measuredWidth - contentWidth) >= 0.5
         if widthChanged {
             measuredWidth = contentWidth
             measuredHeightsByRowID.removeAll(keepingCapacity: true)
         }
-        if needsReconcileAfterLayout || widthChanged {
-            needsReconcileAfterLayout = false
-            rebuildLayoutFrames(viewportWidth: viewportWidth)
+        if rebuild || needsReconcileAfterLayout || widthChanged || abs(viewportHeight - size.height) >= 0.5 {
+            viewportHeight = size.height
+            rebuildLayoutFrames(in: clip, preserving: anchor)
         }
-        reconcileVisibleCells(in: visibleRect, viewportWidth: viewportWidth)
-        reportGeometryIfChanged(visibleRect: visibleRect)
+        let refreshRows = rebuild || needsReconcileAfterLayout || widthChanged
+        needsReconcileAfterLayout = false
+        pendingReset = false
+        reconcileVisibleCells(in: clip, contentWidth: contentWidth, preserving: anchor, refreshRows: refreshRows)
+        scheduleGeometryReport()
     }
 
-    func unmountAllCells() {
+    func detach() {
+        buildView = nil
+        onScrollGeometryChanged = nil
+        clearContent()
+        currentResetToken = nil
+        listAppearance = nil
+    }
+
+    private func clearContent() {
+        geometryTask?.cancel()
+        geometryTask = nil
+        continuationTask?.cancel()
+        continuationTask = nil
+        lastReportedGeometry = nil
+        lastScrollToken = 0
+        stopFollowing()
+        measuredHeightsByRowID.removeAll(keepingCapacity: true)
+        rows = []
+        rowFrames = []
+        needsReconcileAfterLayout = false
+        unmountAllCells()
+    }
+
+    private func unmountAllCells() {
         for cell in mountedCellsByRowID.values {
             cell.removeFromSuperview()
             recycle(cell)
@@ -273,27 +368,23 @@ package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: E
     }
 
     private func handleDynamicHeightChange(rowID: ID, newHeight: CGFloat) {
-        guard !isReconciling else { return }
-        if let previous = measuredHeightsByRowID[rowID], abs(previous - newHeight) < 1.0 {
-            return
-        }
+        guard mountedCellsByRowID[rowID] != nil else { return }
+        if let previous = measuredHeightsByRowID[rowID], abs(previous - newHeight) < 1 { return }
         measuredHeightsByRowID[rowID] = newHeight
-        guard let scrollView = enclosingScrollView else { return }
-        let viewportWidth = scrollView.contentView.bounds.width > 0
-            ? scrollView.contentView.bounds.width
-            : scrollView.bounds.width
-        guard viewportWidth > 0, scrollView.contentView.bounds.height > 0 else { return }
-        rebuildLayoutFrames(viewportWidth: viewportWidth)
-        reconcileVisibleCells(in: scrollView.contentView.bounds, viewportWidth: viewportWidth)
-        reportGeometryIfChanged(visibleRect: scrollView.contentView.bounds)
+        // Height observations come from nested SwiftUI layout. Coalesce them outside that pass.
+        scheduleContinuation()
     }
 
-    private func rebuildLayoutFrames(viewportWidth: CGFloat) {
+    private func rebuildLayoutFrames(in clip: NSClipView, preserving anchor: Anchor?) {
+        var targetY = clip.bounds.minY
         rowFrames.removeAll(keepingCapacity: true)
         rowFrames.reserveCapacity(rows.count)
         var y = contentInsets.top
         for (index, row) in rows.enumerated() {
-            let height = measuredHeightsByRowID[row.id] ?? row.estimatedHeight
+            let height = measuredHeightsByRowID[row.id] ?? max(16, row.estimatedHeight)
+            if case let .reading(id, offset) = anchor, row.id == id {
+                targetY = y + min(offset, height - 1)
+            }
             rowFrames.append((y: y, height: height))
             y += height
             if index + 1 < rows.count {
@@ -301,17 +392,24 @@ package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: E
             }
         }
         y += contentInsets.bottom + bottomPadding
-        let targetHeight = max(y, enclosingScrollView?.contentView.bounds.height ?? 0)
-        let targetWidth = max(viewportWidth, 0)
-        if abs(frame.width - targetWidth) >= 0.5 || abs(frame.height - targetHeight) >= 0.5 {
-            setFrameSize(NSSize(width: targetWidth, height: targetHeight))
+        let size = NSSize(width: clip.bounds.width, height: max(y, clip.bounds.height))
+        if frame.size != size {
+            setFrameSize(size)
+        }
+        let maxY = max(0, frame.height - clip.bounds.height)
+        if case .bottom = anchor { targetY = maxY }
+        if case .top = anchor { targetY = 0 }
+        targetY = min(max(0, targetY), maxY)
+        if abs(targetY - clip.bounds.minY) >= 0.5 {
+            clip.scroll(to: NSPoint(x: 0, y: targetY))
+            enclosingScrollView?.reflectScrolledClipView(clip)
         }
     }
 
-    private func visibleIndexRange(in visibleRect: CGRect) -> Range<Int> {
+    private func visibleIndexRange(in visibleRect: CGRect, overscan: CGFloat) -> Range<Int> {
         guard !rowFrames.isEmpty else { return 0 ..< 0 }
-        let minY = max(0, visibleRect.minY - Self.viewportOverscan)
-        let maxY = visibleRect.maxY + Self.viewportOverscan
+        let minY = max(0, visibleRect.minY - overscan)
+        let maxY = visibleRect.maxY + overscan
 
         var low = 0
         var high = rowFrames.count
@@ -340,16 +438,17 @@ package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: E
         return first ..< low
     }
 
-    private func reconcileVisibleCells(in visibleRect: CGRect, viewportWidth: CGFloat) {
-        guard !isReconciling else { return }
-        isReconciling = true
-        defer { isReconciling = false }
-
+    private func reconcileVisibleCells(
+        in clip: NSClipView,
+        contentWidth: CGFloat,
+        preserving anchor: Anchor?,
+        refreshRows: Bool
+    ) {
         guard let buildView else { return }
-        let contentWidth = max(1, viewportWidth - contentInsets.left - contentInsets.right)
-
-        for pass in 0 ..< 2 {
-            let range = visibleIndexRange(in: visibleRect)
+        // Each measurement can expose more rows. Bound synchronous work, then continue
+        // on the next main-actor turn if the newly visible range is still incomplete.
+        for pass in 0 ..< 3 {
+            let range = visibleIndexRange(in: clip.bounds, overscan: Self.viewportOverscan)
 
             var desiredIDs = Set<ID>()
             desiredIDs.reserveCapacity(range.count)
@@ -376,9 +475,10 @@ package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: E
             for index in range {
                 let row = rows[index]
                 let rowID = row.id
-                let wasMounted = mountedCellsByRowID[rowID] != nil
                 let cell: AppKitVirtualizedListCellView<ID, RenderKey>
                 if let existing = mountedCellsByRowID[rowID] {
+                    // Scrolling alone cannot change a mounted message's render key.
+                    guard refreshRows, pass == 0 else { continue }
                     cell = existing
                 } else {
                     cell = dequeueCell()
@@ -401,7 +501,7 @@ package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: E
                     observesDynamicHeight: observesDynamicHeight,
                     view: { buildView(rowID, row.renderKey) }
                 )
-                if !wasMounted || contentChanged {
+                if contentChanged {
                     cellsNeedingLayout.insert(rowID)
                 }
 
@@ -422,7 +522,7 @@ package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: E
             }
 
             if heightChanged {
-                rebuildLayoutFrames(viewportWidth: viewportWidth)
+                rebuildLayoutFrames(in: clip, preserving: anchor)
             }
 
             for index in range {
@@ -444,9 +544,11 @@ package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: E
                 }
             }
 
-            if !heightChanged || pass == 1 || visibleIndexRange(in: visibleRect) == range {
+            if !heightChanged || visibleIndexRange(in: clip.bounds, overscan: Self.viewportOverscan) == range {
+                pendingJump = false
                 break
             }
+            if pass == 2 { scheduleContinuation() }
         }
 
         if measuredHeightsByRowID.count > max(rows.count * 2, 256) {
@@ -455,18 +557,33 @@ package final class AppKitVirtualizedListDocumentView<ID: Hashable, RenderKey: E
         }
     }
 
-    private func reportGeometryIfChanged(visibleRect: CGRect) {
-        guard let onScrollGeometryChanged else { return }
-        let contentHeight = frame.height
-        let visibleMaxY = visibleRect.maxY
-        if let last = lastReportedGeometry,
-           abs(last.contentHeight - contentHeight) < 0.5,
-           abs(last.visibleMaxY - visibleMaxY) < 0.5
-        {
-            return
+    private func scheduleContinuation() {
+        guard continuationTask == nil else { return }
+        continuationTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            continuationTask = nil
+            reconcile(rebuild: true)
         }
-        lastReportedGeometry = (contentHeight, visibleMaxY)
-        onScrollGeometryChanged(contentHeight, visibleMaxY)
+    }
+
+    /// Do not publish transient measurements or mutate SwiftUI state inside updateNSView.
+    private func scheduleGeometryReport() {
+        guard onScrollGeometryChanged != nil, geometryTask == nil else { return }
+        geometryTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            geometryTask = nil
+            guard continuationTask == nil, let clip = enclosingScrollView?.contentView else { return }
+            let contentHeight = frame.height
+            let visibleMaxY = clip.bounds.maxY
+            if let last = lastReportedGeometry,
+               abs(last.contentHeight - contentHeight) < 0.5,
+               abs(last.visibleMaxY - visibleMaxY) < 0.5
+            {
+                return
+            }
+            lastReportedGeometry = (contentHeight, visibleMaxY)
+            onScrollGeometryChanged?(contentHeight, visibleMaxY)
+        }
     }
 
     private func dequeueCell() -> AppKitVirtualizedListCellView<ID, RenderKey> {
@@ -491,9 +608,7 @@ package final class AppKitVirtualizedListScrollView<ID: Hashable, RenderKey: Equ
     package let listDocumentView = AppKitVirtualizedListDocumentView<ID, RenderKey>()
     private var clipBoundsObserver: NSObjectProtocol?
     private var lastViewportSize: CGSize = .zero
-    private var lastHandledScrollToBottomToken: UInt64 = 0
-    private var pendingScrollToBottom = false
-    private var pendingScrollToBottomAnimated = false
+    private var liveScrollObserver: NSObjectProtocol?
 
     var onUserWheelInteraction: (() -> Void)?
 
@@ -518,6 +633,11 @@ package final class AppKitVirtualizedListScrollView<ID: Hashable, RenderKey: Equ
                 self?.reconcileViewport()
             }
         }
+        liveScrollObserver = NotificationCenter.default.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification, object: self, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.userDidScroll() }
+        }
     }
 
     @available(*, unavailable)
@@ -526,9 +646,17 @@ package final class AppKitVirtualizedListScrollView<ID: Hashable, RenderKey: Equ
     }
 
     deinit {
-        if let clipBoundsObserver {
-            NotificationCenter.default.removeObserver(clipBoundsObserver)
-        }
+        if let clipBoundsObserver { NotificationCenter.default.removeObserver(clipBoundsObserver) }
+        if let liveScrollObserver { NotificationCenter.default.removeObserver(liveScrollObserver) }
+    }
+
+    func detach() {
+        if let clipBoundsObserver { NotificationCenter.default.removeObserver(clipBoundsObserver) }
+        if let liveScrollObserver { NotificationCenter.default.removeObserver(liveScrollObserver) }
+        clipBoundsObserver = nil
+        liveScrollObserver = nil
+        onUserWheelInteraction = nil
+        listDocumentView.detach()
     }
 
     override package func mouseMoved(with _: NSEvent) {
@@ -539,9 +667,14 @@ package final class AppKitVirtualizedListScrollView<ID: Hashable, RenderKey: Equ
 
     override package func scrollWheel(with event: NSEvent) {
         if abs(event.scrollingDeltaY) > 0.1 {
-            onUserWheelInteraction?()
+            userDidScroll()
         }
         super.scrollWheel(with: event)
+    }
+
+    private func userDidScroll() {
+        listDocumentView.stopFollowing()
+        onUserWheelInteraction?()
     }
 
     override package func layout() {
@@ -555,70 +688,15 @@ package final class AppKitVirtualizedListScrollView<ID: Hashable, RenderKey: Equ
         {
             lastViewportSize = size
             reconcileViewport()
-            if pendingScrollToBottom {
-                let animated = pendingScrollToBottomAnimated
-                pendingScrollToBottom = false
-                scrollToBottom(animated: animated)
-            }
         }
     }
 
     package func reconcileViewport() {
-        let viewportWidth = contentView.bounds.width > 0 ? contentView.bounds.width : bounds.width
-        listDocumentView.reconcileForViewportChange(
-            visibleRect: contentView.bounds,
-            viewportWidth: viewportWidth
-        )
+        listDocumentView.reconcileForViewportChange()
     }
 
-    func applyScrollToBottomIfNeeded(token: UInt64, animated: Bool, pinToBottom: Bool) {
-        let tokenChanged = token != lastHandledScrollToBottomToken && token > 0
-        if tokenChanged {
-            lastHandledScrollToBottomToken = token
-        }
-        guard tokenChanged || pinToBottom else { return }
-        guard contentView.bounds.height > 0 else {
-            pendingScrollToBottom = true
-            pendingScrollToBottomAnimated = animated && tokenChanged
-            return
-        }
-        scrollToBottom(animated: animated && tokenChanged)
-    }
-
-    package func scrollToBottom(animated: Bool) {
-        let clipHeight = contentView.bounds.height
-        guard clipHeight > 0 else {
-            pendingScrollToBottom = true
-            pendingScrollToBottomAnimated = animated
-            return
-        }
-        // Reconcile the tail region first so final row heights are measured before jumping.
-        let estimatedBottomY = max(0, listDocumentView.frame.height - clipHeight)
-        let targetOrigin = NSPoint(x: 0, y: estimatedBottomY)
-        if animated {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.18
-                context.allowsImplicitAnimation = true
-                contentView.animator().setBoundsOrigin(targetOrigin)
-            }
-        } else {
-            contentView.scroll(to: targetOrigin)
-        }
-        reflectScrolledClipView(contentView)
-        reconcileViewport()
-
-        // If measuring tail rows grew the document, snap cleanly to the true bottom.
-        let finalBottomY = max(0, listDocumentView.frame.height - clipHeight)
-        if abs(finalBottomY - contentView.bounds.origin.y) >= 1.0, !animated {
-            contentView.scroll(to: NSPoint(x: 0, y: finalBottomY))
-            reflectScrolledClipView(contentView)
-            reconcileViewport()
-        }
-    }
-
-    func scrollToTop() {
-        contentView.scroll(to: .zero)
-        reflectScrolledClipView(contentView)
+    package func scrollToBottom() {
+        listDocumentView.requestBottom()
     }
 }
 
@@ -628,7 +706,15 @@ package final class AppKitVirtualizedListScrollView<ID: Hashable, RenderKey: Equ
 /// Replaces SwiftUI `ScrollView { LazyVStack { ForEach(...) } }` for long transcripts and file lists.
 package struct AppKitVirtualizedListView<ID: Hashable, RenderKey: Equatable>: NSViewRepresentable {
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
+    @Environment(\.font) private var font
+    @Environment(\.windowIsPresentationVisible) private var presented
     @Environment(\.agentModePerfRecorder) private var perfRecorder
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.showDatesInMessageTimestamps) private var showDates
+    @Environment(\.messageTimestampNow) private var timestampNow
+    @Environment(\.calendar) private var calendar
+    @Environment(\.locale) private var locale
 
     package let resetToken: AnyHashable?
     package let rows: [AppKitVirtualizedListRow<ID, RenderKey>]
@@ -638,7 +724,6 @@ package struct AppKitVirtualizedListView<ID: Hashable, RenderKey: Equatable>: NS
     package let observesDynamicHeight: Bool
     package let pinToBottom: Bool
     package let scrollToBottomToken: UInt64
-    package let scrollToBottomAnimated: Bool
     package let onScrollGeometryChanged: ((_ contentHeight: CGFloat, _ visibleMaxY: CGFloat) -> Void)?
     package let onUserWheelInteraction: (() -> Void)?
     package let buildRowView: (ID, RenderKey) -> AnyView
@@ -652,7 +737,6 @@ package struct AppKitVirtualizedListView<ID: Hashable, RenderKey: Equatable>: NS
         observesDynamicHeight: Bool = false,
         pinToBottom: Bool = false,
         scrollToBottomToken: UInt64 = 0,
-        scrollToBottomAnimated: Bool = false,
         onScrollGeometryChanged: ((_ contentHeight: CGFloat, _ visibleMaxY: CGFloat) -> Void)? = nil,
         onUserWheelInteraction: (() -> Void)? = nil,
         buildRowView: @escaping (ID, RenderKey) -> AnyView
@@ -665,7 +749,6 @@ package struct AppKitVirtualizedListView<ID: Hashable, RenderKey: Equatable>: NS
         self.observesDynamicHeight = observesDynamicHeight
         self.pinToBottom = pinToBottom
         self.scrollToBottomToken = scrollToBottomToken
-        self.scrollToBottomAnimated = scrollToBottomAnimated
         self.onScrollGeometryChanged = onScrollGeometryChanged
         self.onUserWheelInteraction = onUserWheelInteraction
         self.buildRowView = buildRowView
@@ -679,27 +762,21 @@ package struct AppKitVirtualizedListView<ID: Hashable, RenderKey: Equatable>: NS
 
     package func updateNSView(_ scrollView: AppKitVirtualizedListScrollView<ID, RenderKey>, context _: Context) {
         wireCallbacks(on: scrollView)
-        let viewportWidth = scrollView.contentView.bounds.width > 0
-            ? scrollView.contentView.bounds.width
-            : scrollView.bounds.width
-        let didReset = scrollView.listDocumentView.update(
+        let appearance = AppKitListAppearance(
+            preset: fontPreset, font: font, presented: presented,
+            scheme: colorScheme, enabled: isEnabled, dates: showDates,
+            today: showDates ? timestampNow : nil, calendar: calendar, locale: locale
+        )
+        scrollView.listDocumentView.update(
             resetToken: resetToken,
             rows: rows,
             contentInsets: contentInsets,
             rowSpacing: rowSpacing,
             bottomPadding: bottomPadding,
             observesDynamicHeight: observesDynamicHeight,
-            visibleRect: scrollView.contentView.bounds,
-            viewportWidth: viewportWidth
-        )
-        if didReset, !pinToBottom, scrollToBottomToken == 0 {
-            scrollView.scrollToTop()
-            scrollView.reconcileViewport()
-        }
-        scrollView.applyScrollToBottomIfNeeded(
-            token: scrollToBottomToken,
-            animated: scrollToBottomAnimated,
-            pinToBottom: pinToBottom
+            appearance: appearance,
+            pinToBottom: pinToBottom,
+            scrollToBottomToken: scrollToBottomToken
         )
     }
 
@@ -707,18 +784,34 @@ package struct AppKitVirtualizedListView<ID: Hashable, RenderKey: Equatable>: NS
         _ scrollView: AppKitVirtualizedListScrollView<ID, RenderKey>,
         coordinator _: ()
     ) {
-        scrollView.listDocumentView.unmountAllCells()
+        scrollView.detach()
     }
 
     private func wireCallbacks(on scrollView: AppKitVirtualizedListScrollView<ID, RenderKey>) {
         let currentFontPreset = fontPreset
+        let currentFont = font
+        let currentPresentation = presented
         let currentPerfRecorder = perfRecorder
         let rowBuilder = buildRowView
+        let scheme = colorScheme
+        let enabled = isEnabled
+        let dates = showDates
+        let now = timestampNow
+        let currentCalendar = calendar
+        let currentLocale = locale
         scrollView.listDocumentView.buildView = { id, key in
             AnyView(
                 rowBuilder(id, key)
                     .environment(\.repoPromptFontScalePreset, currentFontPreset)
+                    .font(currentFont)
+                    .environment(\.windowIsPresentationVisible, currentPresentation)
                     .environment(\.agentModePerfRecorder, currentPerfRecorder)
+                    .environment(\.colorScheme, scheme)
+                    .environment(\.isEnabled, enabled)
+                    .environment(\.showDatesInMessageTimestamps, dates)
+                    .environment(\.messageTimestampNow, now)
+                    .environment(\.calendar, currentCalendar)
+                    .environment(\.locale, currentLocale)
             )
         }
         scrollView.listDocumentView.onScrollGeometryChanged = onScrollGeometryChanged

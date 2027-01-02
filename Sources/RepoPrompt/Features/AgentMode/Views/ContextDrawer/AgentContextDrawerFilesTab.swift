@@ -14,7 +14,7 @@ func agentContextFilesShouldResetModel(
     previousIdentity: AgentSelectedFilesModelIdentity,
     currentIdentity: AgentSelectedFilesModelIdentity
 ) -> Bool {
-    !previousIdentity.hasSameMutationRoute(as: currentIdentity)
+    previousIdentity.mutationRoute != currentIdentity.mutationRoute
 }
 
 func agentContextFilesCanMutateCurrentModel(
@@ -505,42 +505,56 @@ struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
             )
         } else {
             let canMutate = canMutateCurrentModel
+            let route = SelectedFilesRoute(
+                model: ObjectIdentifier(modelCoordinator),
+                source: renderSnapshot.modelRequestIdentity.mutationRoute,
+                subtab: detailStore.filesSubtab
+            )
             let virtualRows = activeRows.map { row in
                 AppKitVirtualizedListRow(
                     id: row.id,
                     renderKey: SelectedFileRowRenderKey(
                         row: row,
-                        canRemove: canMutate && row.canRemove,
                         canMutate: canMutate
                     ),
                     estimatedHeight: 54
                 )
             }
             AppKitVirtualizedListView(
-                resetToken: detailStore.filesSubtab,
+                resetToken: route,
                 rows: virtualRows,
                 contentInsets: NSEdgeInsets(top: 0, left: 0, bottom: 20, right: 4),
                 rowSpacing: 8,
                 observesDynamicHeight: false
             ) { _, key in
-                AnyView(selectedFileCard(key.row))
+                AnyView(selectedFileCard(key.row, canMutate: key.canMutate))
             }
         }
     }
 
+    /// Preserve scroll position when the contents of a selection change.
+    private struct SelectedFilesRoute: Hashable {
+        let model: ObjectIdentifier
+        let source: AgentSelectedFilesModelIdentity.MutationRoute
+        let subtab: AgentContextDrawerUIStore.FilesSubtab
+    }
+
     private struct SelectedFileRowRenderKey: Equatable {
         let row: AgentContextExportRow
-        let canRemove: Bool
         let canMutate: Bool
     }
 
-    private func selectedFileCard(_ row: AgentContextExportRow) -> some View {
+    private var displayedRowModel: AgentContextExportModel? {
+        modelCoordinator.displayedModel(for: renderSnapshot.modelRequestIdentity.mutationRoute)
+    }
+
+    private func selectedFileCard(_ row: AgentContextExportRow, canMutate: Bool) -> some View {
         AgentContextSelectedFileCard(
             row: row,
-            canRemove: canMutateCurrentModel && row.canRemove,
+            canRemove: canMutate && row.canRemove,
             previewCoordinator: previewCoordinator,
             onLoadContent: { row, purpose in
-                guard let model = currentModel else { return nil }
+                guard let model = displayedRowModel else { return nil }
                 return await AgentContextExportResolver.loadRowContent(
                     for: row,
                     model: model,
@@ -548,20 +562,20 @@ struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
                     purpose: purpose
                 )
             },
-            onPromoteToFullFile: canMutateCurrentModel ? { row in
-                guard let model = currentModel else { return }
+            onPromoteToFullFile: canMutate ? { row in
+                guard canMutateCurrentModel, let model = displayedRowModel else { return }
                 promoteToFullFile(row, from: model)
             } : nil,
-            onDemoteToCodemap: canMutateCurrentModel ? { row in
-                guard let model = currentModel else { return }
+            onDemoteToCodemap: canMutate ? { row in
+                guard canMutateCurrentModel, let model = displayedRowModel else { return }
                 demoteToCodemap(row, from: model)
             } : nil,
-            onClearSlices: canMutateCurrentModel ? { row in
-                guard let model = currentModel else { return }
+            onClearSlices: canMutate ? { row in
+                guard canMutateCurrentModel, let model = displayedRowModel else { return }
                 clearSlices(row, from: model)
             } : nil,
             onRemove: { row in
-                guard let model = currentModel else { return }
+                guard canMutateCurrentModel, let model = displayedRowModel else { return }
                 remove(row, from: model)
             }
         )

@@ -82,19 +82,21 @@ struct ChatMessagesView: View {
 
     @State private var didChatChange = false
 
-    @State private var scrollWorkGate = WorkItemGate()
+    @State private var editDrafts = MessageEditDrafts()
     @State private var transcriptRevision = 0
 
     @State private var loadingSessionID: UUID?
     @State private var pinnedOverrideSessionID: UUID?
 
-    /// Used to reset AppKit scroll position and cached row heights on session switches.
-    @State private var refreshToken = UUID()
     @State private var scrollToBottomToken: UInt64 = 0
-    @State private var scrollToBottomAnimated = false
+
+    private struct TranscriptIdentity: Hashable {
+        let owner: ObjectIdentifier
+        let sessionID: UUID?
+    }
 
     private struct MessageRowRenderKey: Equatable {
-        let message: AIChatMessage
+        let value: MessageBubbleValue
         let isLatestMessage: Bool
         let oracleElapsedSeconds: Double?
         let mutationSessionID: UUID?
@@ -166,7 +168,9 @@ struct ChatMessagesView: View {
         }
         .onAppear {
             if autoScrollOnAppear {
-                scrollToBottom(true, false)
+                setAutoScrollEnabled(isRenderedSessionStreaming)
+                didChatChange = renderedMessages.isEmpty
+                scrollToBottomToken &+= 1
             }
         }
         .onReceive(viewModel.transcriptChanges(for: renderedSessionID)) { changedSessionID in
@@ -182,7 +186,6 @@ struct ChatMessagesView: View {
             }
             pinOverrideSession(sessionIDOverride)
             let needsLoad = viewModel.sessionNeedsMessageLoad(for: sessionIDOverride)
-            didChatChange = autoScrollOnAppear && renderedMessages.isEmpty
             if needsLoad {
                 loadingSessionID = sessionIDOverride
                 _ = await viewModel.ensureSessionMessagesLoaded(sessionIDOverride)
@@ -194,36 +197,22 @@ struct ChatMessagesView: View {
             }
         }
         .onDisappear {
-            scrollWorkGate.cancel()
             loadingSessionID = nil
             releasePinnedOverrideSession()
         }
-        .onChange(of: bottomOcclusion) { _, _ in
-            guard autoScrollEnabled else { return }
-            scrollToBottom(true, false)
-        }
-        .onChange(of: renderedMessages) { _, _ in
-            if autoScrollEnabled || didChatChange {
-                scrollToBottom(didChatChange, !didChatChange)
+        .onChange(of: renderedMessages.isEmpty) { _, empty in
+            if didChatChange, !empty {
                 didChatChange = false
+                scrollToBottomToken &+= 1
             }
         }
-        .onChange(of: isRenderedSessionStreaming) { _, isInProgress in
-            if isInProgress {
-                setAutoScrollEnabled(true)
-                scrollToBottom(false)
-            } else {
-                setAutoScrollEnabled(false)
-            }
+        .onChange(of: isRenderedSessionStreaming) { _, streaming in
+            setAutoScrollEnabled(streaming)
         }
         .onChange(of: renderedSessionID) { _, _ in
-            guard sessionIDOverride == nil else { return }
-            scrollWorkGate.cancel()
-            didChatChange = true
-            refreshToken = UUID()
-            if isRenderedSessionStreaming {
-                setAutoScrollEnabled(true)
-            }
+            didChatChange = autoScrollOnAppear && renderedMessages.isEmpty
+            scrollToBottomToken = autoScrollOnAppear ? 1 : 0
+            setAutoScrollEnabled(isRenderedSessionStreaming)
         }
     }
 
@@ -242,7 +231,7 @@ struct ChatMessagesView: View {
             AppKitVirtualizedListRow(
                 id: message.id,
                 renderKey: MessageRowRenderKey(
-                    message: message,
+                    value: MessageBubbleValue(message: message),
                     isLatestMessage: message.id == latestMessageID,
                     oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message),
                     mutationSessionID: owner,
@@ -254,7 +243,7 @@ struct ChatMessagesView: View {
             )
         }
         return AppKitVirtualizedListView(
-            resetToken: refreshToken,
+            resetToken: TranscriptIdentity(owner: ObjectIdentifier(viewModel), sessionID: renderedSessionID),
             rows: rows,
             contentInsets: NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16),
             rowSpacing: 20,
@@ -262,7 +251,6 @@ struct ChatMessagesView: View {
             observesDynamicHeight: true,
             pinToBottom: autoScrollEnabled,
             scrollToBottomToken: scrollToBottomToken,
-            scrollToBottomAnimated: scrollToBottomAnimated,
             onScrollGeometryChanged: { contentHeight, visibleMaxY in
                 let zone = ChatTranscriptNearBottomZone.classify(
                     contentHeight: contentHeight,
@@ -274,21 +262,21 @@ struct ChatMessagesView: View {
                 }
             },
             onUserWheelInteraction: {
-                scrollWorkGate.cancel()
                 didChatChange = false
                 setAutoScrollEnabled(false)
             }
         ) { _, key in
             AnyView(
                 MessageBubble(
-                    message: key.message,
+                    message: key.value.message,
                     viewModel: viewModel,
                     isLatestMessage: key.isLatestMessage,
                     actionPolicy: key.actionPolicy,
                     oracleElapsedSeconds: key.oracleElapsedSeconds,
                     mutationSessionID: key.mutationSessionID,
                     isSessionStreaming: key.isSessionStreaming,
-                    debugMode: key.debugMode
+                    debugMode: key.debugMode,
+                    editDrafts: editDrafts
                 )
                 .equatable()
             )
@@ -339,18 +327,9 @@ struct ChatMessagesView: View {
         self.pinnedOverrideSessionID = nil
     }
 
-    /// Scrolls to the bottom of the AppKit transcript.
-    private func scrollToBottom(_ didChange: Bool, _ animate: Bool = true) {
-        let delay = didChange ? 0 : 0.12
-        scrollWorkGate.schedule(after: delay) {
-            scrollToBottomAnimated = animate
-            scrollToBottomToken &+= 1
-        }
-    }
-
     /// Handles taps on the bottom button, scrolling to bottom and enabling auto-scroll.
     private func handleBottomButtonTap() {
-        scrollToBottom(true)
+        scrollToBottomToken &+= 1
         setAutoScrollEnabled(true)
     }
 

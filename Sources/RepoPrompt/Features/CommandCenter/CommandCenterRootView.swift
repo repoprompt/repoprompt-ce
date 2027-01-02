@@ -393,23 +393,20 @@ private struct CommandCenterConversationPane: View {
     let hasSelection: Bool
     let onOpenInWorkspace: (UUID) -> Void
 
-    @State private var scrollToBottomToken: UInt64 = 0
-    @State private var lastTailKey: String?
-
     var body: some View {
         if conversation.isLoading {
             ProgressView("Loading selected conversation…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let snapshot = conversation.snapshot {
-            let resetKey = "\(snapshot.workspaceID.uuidString):\(snapshot.tabID?.uuidString ?? "none")"
             let rows = buildConversationRows(snapshot: snapshot)
 
             AppKitVirtualizedListView(
-                resetToken: resetKey,
+                resetToken: conversation.selectedID,
                 rows: rows,
                 contentInsets: NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20),
                 rowSpacing: 10,
                 observesDynamicHeight: true,
-                scrollToBottomToken: scrollToBottomToken
+                // One jump per selected session, even for saved sessions without a tab.
+                scrollToBottomToken: 1
             ) { _, key in
                 switch key {
                 case let .showEarlier(isDisabled):
@@ -442,16 +439,6 @@ private struct CommandCenterConversationPane: View {
                     )
                 }
             }
-            .onAppear {
-                if lastTailKey != resetKey {
-                    lastTailKey = resetKey
-                    scrollToBottomToken &+= 1
-                }
-            }
-            .onChange(of: resetKey) { _, nextKey in
-                lastTailKey = nextKey
-                scrollToBottomToken &+= 1
-            }
         } else {
             ContentUnavailableView(
                 hasSelection ? "Conversation not loaded" : "New session",
@@ -476,7 +463,8 @@ private struct CommandCenterConversationPane: View {
             rows.append(.init(
                 id: .showEarlier,
                 renderKey: .showEarlier(isDisabled: conversation.rowLimit >= 5000),
-                estimatedHeight: 34
+                estimatedHeight: 34,
+                anchorsReadingPosition: false
             ))
         }
         for item in visibleRows {
