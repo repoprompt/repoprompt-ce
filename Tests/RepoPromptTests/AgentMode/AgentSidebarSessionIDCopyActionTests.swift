@@ -1,3 +1,4 @@
+import AppKit
 @testable import RepoPromptApp
 import XCTest
 
@@ -66,10 +67,8 @@ final class AgentSidebarSessionIDCopyActionTests: XCTestCase {
     func testRowsExposeInjectedSessionIDCopyAction() throws {
         let rootSessionID = try XCTUnwrap(UUID(uuidString: "11111111-1111-1111-1111-111111111111"))
         let subagentSessionID = try XCTUnwrap(UUID(uuidString: "22222222-2222-2222-2222-222222222222"))
-        let archivedSessionID = try XCTUnwrap(UUID(uuidString: "33333333-3333-3333-3333-333333333333"))
         var rootWrites: [String] = []
         var subagentWrites: [String] = []
-        var archivedWrites: [String] = []
 
         let rootRow = makeActiveRow(
             threadDepth: 0,
@@ -85,21 +84,12 @@ final class AgentSidebarSessionIDCopyActionTests: XCTestCase {
                 clipboardWriter: { subagentWrites.append($0) }
             )
         )
-        let archivedRow = makeArchivedRow(
-            sessionID: archivedSessionID,
-            sessionIDCopyAction: AgentSidebarSessionIDCopyAction(
-                sessionID: archivedSessionID,
-                clipboardWriter: { archivedWrites.append($0) }
-            )
-        )
 
         rootRow.sessionIDCopyAction.perform()
         subagentRow.sessionIDCopyAction.perform()
-        archivedRow.sessionIDCopyAction.perform()
 
         XCTAssertEqual(rootWrites, ["11111111-1111-1111-1111-111111111111"])
         XCTAssertEqual(subagentWrites, ["22222222-2222-2222-2222-222222222222"])
-        XCTAssertEqual(archivedWrites, ["33333333-3333-3333-3333-333333333333"])
     }
 
     private func makeActiveRow(
@@ -122,19 +112,55 @@ final class AgentSidebarSessionIDCopyActionTests: XCTestCase {
         )
     }
 
-    private func makeArchivedRow(
-        sessionID: UUID,
-        sessionIDCopyAction: AgentSidebarSessionIDCopyAction
-    ) -> AgentStashedSessionRow {
-        AgentStashedSessionRow(
-            stashed: StashedTab(
-                tab: ComposeTabState(activeAgentSessionID: sessionID)
-            ),
-            onSelectionGesture: { _ in .ignored },
-            onRestore: {},
-            onDelete: {},
-            sessionIDCopyAction: sessionIDCopyAction,
-            metrics: AgentStashedSessionRowMetrics(fontPreset: .normal)
-        )
+    func testArchivedMenuRejectsReuseAndChangesOfOwnerOrSelection() throws {
+        let app = NSApplication.shared
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        let firstOwner = AgentSidebarActiveRowActions()
+        let secondOwner = AgentSidebarActiveRowActions()
+        let first = UUID(), second = UUID()
+        var writes: [String] = []
+        var owners: [ObjectIdentifier] = []
+        let cell = AppKitSidebarArchivedRowCellView { model, owner in
+            owners.append(ObjectIdentifier(owner))
+            AgentSidebarSessionIDCopyAction(
+                sessionID: model.sessionID,
+                clipboardWriter: { writes.append($0) }
+            ).perform()
+        }
+        func bind(_ id: UUID, owner: AgentSidebarActiveRowActions, selecting: Bool = false) throws -> NSMenuItem {
+            let model = AgentSidebarArchivedRowModel(
+                stashedID: id, tabID: id, title: "Saved", isPinned: false, workspaceID: nil,
+                sessionID: id, creatorSessionID: nil, creatorDisplayName: nil,
+                isSelected: selecting, showsSelectionPresentation: selecting, isInteractionEnabled: true,
+                commandProgressKind: nil, metrics: .init(fontPreset: .normal)
+            )
+            cell.configure(
+                rowID: .archivedRow(id), width: 280, renderKey: .archivedRow(model: model),
+                content: .archivedRow(model: model, fontPreset: .normal, actions: owner)
+            )
+            return try XCTUnwrap(cell.menu(for: event)?.item(withTitle: AgentSidebarSessionIDCopyAction.menuTitle))
+        }
+
+        func invoke(_ item: NSMenuItem) throws {
+            XCTAssertTrue(try app.sendAction(XCTUnwrap(item.action), to: item.target, from: item))
+        }
+
+        let old = try bind(first, owner: firstOwner)
+        try invoke(old)
+        cell.resetForReuse()
+        let sameOwner = try bind(second, owner: firstOwner)
+        try invoke(old)
+        let current = try bind(second, owner: secondOwner)
+        try invoke(sameOwner)
+        try invoke(current)
+        let disabled = try bind(second, owner: secondOwner, selecting: true)
+        XCTAssertFalse(disabled.isEnabled)
+        try invoke(current)
+        try invoke(disabled)
+        XCTAssertEqual(writes, [first.uuidString, second.uuidString])
+        XCTAssertEqual(owners, [ObjectIdentifier(firstOwner), ObjectIdentifier(secondOwner)])
     }
 }

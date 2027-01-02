@@ -67,7 +67,8 @@ final class AppKitSidebarDateHeaderCellView: NSView, AppKitSidebarCellView {
         wantsLayer = false
         addSubview(titleLabel)
         setAccessibilityElement(true)
-        setAccessibilityRole(.staticText)
+        // The typed heading constant is only available on macOS 26 and later.
+        setAccessibilityRole(NSAccessibility.Role(rawValue: "AXHeading"))
     }
 
     @available(*, unavailable)
@@ -112,6 +113,7 @@ final class AppKitSidebarDateHeaderCellView: NSView, AppKitSidebarCellView {
         contentRevision = nil
         activeOccurrenceID = nil
         titleLabel.stringValue = ""
+        setAccessibilityLabel(nil)
     }
 
     override func layout() {
@@ -144,7 +146,6 @@ final class AppKitSidebarMessageCellView: NSView, AppKitSidebarCellView {
     private var leadingInset: CGFloat = 34
     private var trailingPadding: CGFloat = 10
     private var verticalPadding: CGFloat = 8
-    private var fontPreset: FontScalePreset = .normal
 
     private let progressIndicator: NSProgressIndicator
     private let messageLabel: NSTextField
@@ -201,7 +202,6 @@ final class AppKitSidebarMessageCellView: NSView, AppKitSidebarCellView {
             leadingInset = leading
             trailingPadding = trailing
             verticalPadding = vertical
-            fontPreset = preset
             messageLabel.stringValue = title
             messageLabel.font = preset.nsFont(sizeAtNormal: 12)
             setAccessibilityLabel(title)
@@ -226,7 +226,7 @@ final class AppKitSidebarMessageCellView: NSView, AppKitSidebarCellView {
     func measuredHeight(forWidth width: CGFloat, fallback: CGFloat) -> CGFloat {
         guard width > 0 else { return fallback }
         let spinnerWidth: CGFloat = showsProgress ? 22 : 0
-        let availableTextWidth = max(40, width - leadingInset - trailingPadding - spinnerWidth)
+        let availableTextWidth = max(1, width - leadingInset - trailingPadding - spinnerWidth)
         let fitted = messageLabel.sizeThatFits(NSSize(width: availableTextWidth, height: .greatestFiniteMagnitude))
         let contentHeight = max(showsProgress ? 16 : 0, ceil(fitted.height))
         return max(16, (contentHeight + verticalPadding * 2).rounded(.up))
@@ -241,6 +241,7 @@ final class AppKitSidebarMessageCellView: NSView, AppKitSidebarCellView {
         progressIndicator.stopAnimation(nil)
         progressIndicator.isHidden = true
         messageLabel.stringValue = ""
+        setAccessibilityLabel(nil)
     }
 
     override func layout() {
@@ -252,7 +253,7 @@ final class AppKitSidebarMessageCellView: NSView, AppKitSidebarCellView {
             progressIndicator.frame = CGRect(x: x, y: spinnerY, width: spinnerSize, height: spinnerSize)
             x += spinnerSize + 6
         }
-        let availableWidth = max(0, bounds.width - x - trailingPadding)
+        let availableWidth = max(1, bounds.width - x - trailingPadding)
         let fitted = messageLabel.sizeThatFits(NSSize(width: availableWidth, height: .greatestFiniteMagnitude))
         let textHeight = ceil(fitted.height)
         let textY = floor((bounds.height - textHeight) / 2)
@@ -260,10 +261,26 @@ final class AppKitSidebarMessageCellView: NSView, AppKitSidebarCellView {
     }
 }
 
-// MARK: - Native Hover Symbol Button
+/// NSButton can run a nested event loop. A press on a row that was recycled while
+/// tracking must never invoke the new occupant's action.
+@MainActor
+private class AppKitSidebarRowButton: NSButton {
+    private var pressedBinding: NSObject?
+
+    override func mouseDown(with event: NSEvent) {
+        guard let row = superview as? AppKitSidebarArchivedRowCellView else { return }
+        pressedBinding = row.binding
+        defer { pressedBinding = nil }
+        super.mouseDown(with: event)
+    }
+
+    func matches(_ binding: NSObject) -> Bool {
+        pressedBinding == nil || pressedBinding === binding
+    }
+}
 
 @MainActor
-private final class AppKitSidebarHoverSymbolButton: NSButton {
+private final class AppKitSidebarHoverSymbolButton: AppKitSidebarRowButton {
     var normalColor: NSColor = .secondaryLabelColor {
         didSet { updateTint() }
     }
@@ -336,10 +353,7 @@ private final class AppKitSidebarHoverSymbolButton: NSButton {
 
 // MARK: - Archived Session Row Native Cell
 
-/// Pure AppKit archived session row cell matching `AgentStashedSessionRow` with zero
-/// `NSHostingController` / SwiftUI `ViewGraph` overhead, deterministic O(1) height measurement,
-/// native `NSMenu` context menu, native `toolTip`s, keyboard Space selection, and full
-/// accessibility support.
+/// Archived session row with native controls and no SwiftUI hosting tree.
 @MainActor
 final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
     let cellKind: AppKitSidebarCellKind = .archivedRow
@@ -349,6 +363,10 @@ final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
 
     private var lastRenderKey: AppKitSidebarCellRenderKey?
     private var model: AgentSidebarArchivedRowModel?
+    // A menu, a press or a VoiceOver action may outlive a cell's current occupant.
+    fileprivate private(set) var binding = NSObject()
+    private var pressedBinding: NSObject?
+    private let copySessionID: @MainActor (AgentSidebarArchivedRowModel, AgentSidebarActiveRowActions) -> Void
     private var fontPreset: FontScalePreset = .normal
     private weak var actions: AgentSidebarActiveRowActions?
     private var isHovered = false
@@ -371,8 +389,13 @@ final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
         true
     }
 
-    init() {
-        selectionButton = NSButton(frame: .zero)
+    init(copySessionID: @escaping @MainActor (AgentSidebarArchivedRowModel, AgentSidebarActiveRowActions) -> Void = { model, actions in
+        AgentSidebarSessionIDCopyAction.systemClipboard(sessionID: model.sessionID) { id in
+            actions.isCurrentArchivedSessionID(id, for: model)
+        }.perform()
+    }) {
+        self.copySessionID = copySessionID
+        selectionButton = AppKitSidebarRowButton(frame: .zero)
         selectionButton.isBordered = false
         selectionButton.bezelStyle = .inline
         selectionButton.imagePosition = .imageOnly
@@ -395,7 +418,7 @@ final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
         titleLabel.usesSingleLineMode = true
         titleLabel.cell?.truncatesLastVisibleLine = true
 
-        creatorButton = NSButton(frame: .zero)
+        creatorButton = AppKitSidebarRowButton(frame: .zero)
         creatorButton.isBordered = false
         creatorButton.bezelStyle = .inline
         creatorButton.imagePosition = .imageOnly
@@ -474,12 +497,13 @@ final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
         renderKey: AppKitSidebarCellRenderKey,
         content: AppKitSidebarCellContent
     ) -> Bool {
-        let needsUpdate = self.rowID != rowID || lastRenderKey != renderKey
-        let rowChanged = self.rowID != rowID
-        self.rowID = rowID
-        guard needsUpdate else { return false }
-        lastRenderKey = renderKey
         guard case let .archivedRow(rowModel, preset, rowActions) = content else { return false }
+        let rowChanged = self.rowID != rowID
+        guard rowChanged || lastRenderKey != renderKey || actions !== rowActions || fontPreset != preset else { return false }
+        binding = NSObject()
+        pressedBinding = nil
+        self.rowID = rowID
+        lastRenderKey = renderKey
         model = rowModel
         fontPreset = preset
         actions = rowActions
@@ -508,8 +532,22 @@ final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
         lastRenderKey = nil
         contentRevision = nil
         activeOccurrenceID = nil
+        binding = NSObject()
+        pressedBinding = nil
         model = nil
         actions = nil
+        setAccessibilityLabel(nil)
+        setAccessibilityValue(nil)
+        setAccessibilityCustomActions(nil)
+        selectionButton.isHidden = true
+        selectionButton.setAccessibilityLabel(nil)
+        selectionButton.setAccessibilityValue(nil)
+        creatorButton.isHidden = true
+        creatorButton.toolTip = nil
+        creatorButton.setAccessibilityLabel(nil)
+        restoreButton.isHidden = true
+        deleteButton.isHidden = true
+        pinIconView.isHidden = true
         isHovered = false
         restoreButton.resetHoverState()
         deleteButton.resetHoverState()
@@ -555,6 +593,7 @@ final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
         } else {
             creatorButton.isHidden = true
             creatorButton.toolTip = nil
+            creatorButton.setAccessibilityLabel(nil)
         }
 
         // Pin icon sizing
@@ -565,12 +604,17 @@ final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
         // Accessibility
         setAccessibilityLabel("\(model.title), archived session")
         setAccessibilityValue(model.isSelected ? "Selected" : "Not selected")
-        let toggleAction = NSAccessibilityCustomAction(
-            name: model.isSelected ? "Deselect chat" : "Select chat",
-            target: self,
-            selector: #selector(handleAccessibilityToggleSelection)
-        )
-        setAccessibilityCustomActions([toggleAction])
+        if model.isInteractionEnabled {
+            let toggleAction = NSAccessibilityCustomAction(
+                name: model.isSelected ? "Deselect chat" : "Select chat"
+            ) { [weak self, binding] in
+                guard let self, self.binding === binding else { return false }
+                return toggleSelection()
+            }
+            setAccessibilityCustomActions([toggleAction])
+        } else {
+            setAccessibilityCustomActions(nil)
+        }
 
         updateTrailingControls()
         updateBackgroundAppearance()
@@ -666,13 +710,29 @@ final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
         needsLayout = true
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        if hit === titleLabel || hit === leadingIconView || hit === pinIconView || hit === progressIndicator { return self }
+        return hit
+    }
+
+    override func mouseDown(with _: NSEvent) {
+        pressedBinding = model?.isInteractionEnabled == true ? binding : nil
+    }
+
+    override func mouseDragged(with _: NSEvent) {
+        pressedBinding = nil
+    }
+
     override func mouseUp(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(point) else {
-            super.mouseUp(with: event)
-            return
-        }
-        handleRowTap()
+        let pressed = pressedBinding
+        pressedBinding = nil
+        guard pressed === binding, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        _ = handleRowTap(.currentEvent)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        handleRowTap(.primary)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -684,51 +744,25 @@ final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
     }
 
     override func menu(for _: NSEvent) -> NSMenu? {
-        guard let model else { return nil }
+        guard let model, actions != nil else { return nil }
         let menu = NSMenu()
         menu.autoenablesItems = false
+        func item(_ title: String, _ selector: Selector, enabled: Bool) {
+            let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
+            item.target = self
+            item.representedObject = binding
+            item.isEnabled = enabled
+        }
 
-        let selectItem = NSMenuItem(
-            title: "Select chat",
-            action: #selector(handleContextSelectChat),
-            keyEquivalent: ""
-        )
-        selectItem.target = self
-        selectItem.isEnabled = allowsDirectMutations
-        menu.addItem(selectItem)
-
+        item("Select chat", #selector(handleContextSelectChat), enabled: allowsDirectMutations)
         menu.addItem(.separator())
-
-        let restoreItem = NSMenuItem(
-            title: "Restore tab",
-            action: #selector(handleRestoreButtonClick),
-            keyEquivalent: ""
+        item("Restore tab", #selector(handleRestoreButtonClick), enabled: allowsDirectMutations)
+        item(
+            AgentSidebarSessionIDCopyAction.menuTitle, #selector(handleContextCopySessionID),
+            enabled: !model.showsSelectionPresentation && model.sessionID != nil
         )
-        restoreItem.target = self
-        restoreItem.isEnabled = allowsDirectMutations
-        menu.addItem(restoreItem)
-
-        let copyAction = AgentSidebarSessionIDCopyAction.systemClipboard(sessionID: model.sessionID)
-        let copyItem = NSMenuItem(
-            title: AgentSidebarSessionIDCopyAction.menuTitle,
-            action: #selector(handleContextCopySessionID),
-            keyEquivalent: ""
-        )
-        copyItem.target = self
-        copyItem.isEnabled = !model.showsSelectionPresentation && copyAction.isEnabled
-        menu.addItem(copyItem)
-
         menu.addItem(.separator())
-
-        let deleteItem = NSMenuItem(
-            title: "Delete stashed tab",
-            action: #selector(handleDeleteButtonClick),
-            keyEquivalent: ""
-        )
-        deleteItem.target = self
-        deleteItem.isEnabled = allowsDirectMutations
-        menu.addItem(deleteItem)
-
+        item("Delete stashed tab", #selector(handleDeleteButtonClick), enabled: allowsDirectMutations)
         return menu
     }
 
@@ -823,49 +857,61 @@ final class AppKitSidebarArchivedRowCellView: NSView, AppKitSidebarCellView {
 
     // MARK: - Actions
 
-    private func handleRowTap() {
-        guard let model, let actions, model.isInteractionEnabled else { return }
-        if actions.handleArchivedSelectionGesture(.currentEvent, model: model) == .activate {
+    private func handleRowTap(_ gesture: AgentSidebarSelectionGesture) -> Bool {
+        guard let model, let actions, model.isInteractionEnabled else { return false }
+        switch actions.handleArchivedSelectionGesture(gesture, model: model) {
+        case .activate:
             actions.restoreArchived(model)
+            return true
+        case .selectionChanged:
+            return true
+        case .ignored:
+            return false
         }
     }
 
-    private func toggleSelection() {
-        guard let model, let actions, model.isInteractionEnabled else { return }
-        _ = actions.handleArchivedSelectionGesture(.toggle, model: model)
+    @discardableResult
+    private func toggleSelection() -> Bool {
+        guard let model, let actions, model.isInteractionEnabled else { return false }
+        return actions.handleArchivedSelectionGesture(.toggle, model: model) != .ignored
     }
 
-    @objc private func handleSelectionButtonClick() {
+    private func isCurrentAction(_ sender: Any) -> Bool {
+        if let item = sender as? NSMenuItem {
+            return item.isEnabled && (item.representedObject as? NSObject) === binding
+        }
+        guard let button = sender as? AppKitSidebarRowButton else { return false }
+        return button.superview === self && !button.isHidden && button.isEnabled && button.matches(binding)
+    }
+
+    @objc private func handleSelectionButtonClick(_ sender: NSButton) {
+        guard isCurrentAction(sender), model?.showsSelectionPresentation == true else { return }
         toggleSelection()
     }
 
-    @objc private func handleAccessibilityToggleSelection() -> Bool {
-        toggleSelection()
-        return true
-    }
-
-    @objc private func handleContextSelectChat() {
+    @objc private func handleContextSelectChat(_ sender: NSMenuItem) {
+        guard isCurrentAction(sender), allowsDirectMutations else { return }
         toggleSelection()
     }
 
-    @objc private func handleCreatorButtonClick() {
-        guard let model, let actions else { return }
+    @objc private func handleCreatorButtonClick(_ sender: NSButton) {
+        guard isCurrentAction(sender), let model, let actions else { return }
         actions.openArchivedCreator(model)
     }
 
-    @objc private func handleRestoreButtonClick() {
-        guard let model, let actions else { return }
+    @objc private func handleRestoreButtonClick(_ sender: Any) {
+        guard isCurrentAction(sender), allowsDirectMutations, let model, let actions else { return }
         actions.restoreArchived(model)
     }
 
-    @objc private func handleDeleteButtonClick() {
-        guard let model, let actions else { return }
+    @objc private func handleDeleteButtonClick(_ sender: Any) {
+        guard isCurrentAction(sender), allowsDirectMutations, let model, let actions else { return }
         actions.deleteArchived(model)
     }
 
-    @objc private func handleContextCopySessionID() {
-        guard let model else { return }
-        let action = AgentSidebarSessionIDCopyAction.systemClipboard(sessionID: model.sessionID)
-        action.perform()
+    @objc private func handleContextCopySessionID(_ sender: NSMenuItem) {
+        guard isCurrentAction(sender), let model, let actions,
+              !model.showsSelectionPresentation, model.sessionID != nil else { return }
+        copySessionID(model, actions)
     }
 }

@@ -1803,10 +1803,8 @@ extension AgentStashedSessionRowMetrics {
         rowCornerRadius = fontPreset.scaledClamped(16, max: 20)
         rowSpacing = fontPreset.scaledClamped(8, max: 11)
         titlePinSpacing = fontPreset.scaledClamped(6, max: 8)
-        titleVStackSpacing = fontPreset.scaledClamped(2, max: 3)
         leadingIconSize = fontPreset.scaledClamped(12, max: 15)
         leadingIconSlotWidth = AgentSidebarMetrics.statusPlateSize
         pinIconSize = fontPreset.scaledClamped(10, max: 13)
-        titleFont = fontPreset.swiftUIFont(sizeAtNormal: 13)
     }
 }

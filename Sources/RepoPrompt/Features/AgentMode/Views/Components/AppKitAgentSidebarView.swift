@@ -315,10 +315,6 @@ final class AppKitSidebarDocumentView: NSView {
         mountedCellsByRowID.count
     }
 
-    var mountedNativeRowCount: Int {
-        mountedCellsByRowID.values.count { $0.cellKind != .hosted }
-    }
-
     var totalRowCount: Int {
         rows.count
     }
@@ -518,7 +514,6 @@ final class AppKitSidebarDocumentView: NSView {
             for index in range {
                 let descriptor = rows[index]
                 let rowID = descriptor.id
-                let wasMounted = mountedCellsByRowID[rowID] != nil
                 var cell = mountedCellsByRowID[rowID]
 
                 // Scrolling does not change a mounted row's model. Resolve oversight only
@@ -527,6 +522,7 @@ final class AppKitSidebarDocumentView: NSView {
                 if cell == nil || cell?.contentRevision != contentRevision {
                     let built = buildCell(descriptor, contentWidth)
                     let desiredKind = built.content.cellKind
+                    let wasMounted = cell?.cellKind == desiredKind
                     let resolvedCell: any AppKitSidebarCellView
                     if let existing = cell, existing.cellKind == desiredKind {
                         resolvedCell = existing
@@ -636,10 +632,8 @@ final class AppKitSidebarDocumentView: NSView {
 
     private func recycle(_ cell: any AppKitSidebarCellView) {
         cell.resetForReuse()
-        var pool = cellPools[cell.cellKind] ?? []
-        if pool.count < Self.maxPooledCells {
-            pool.append(cell)
-            cellPools[cell.cellKind] = pool
+        if (cellPools[cell.cellKind]?.count ?? 0) < Self.maxPooledCells {
+            cellPools[cell.cellKind, default: []].append(cell)
         }
     }
 }

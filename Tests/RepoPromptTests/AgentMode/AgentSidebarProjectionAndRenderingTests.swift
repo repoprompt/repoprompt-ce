@@ -2543,6 +2543,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     func testArchivedRowsAndDateHeadersRenderAsPureAppKitNativeCellsWithoutNSHostingView() async throws {
         let fixture = try await makeFixture(archivedCount: Self.rowCount)
         fixture.vm.ui.sessionSidebar.setSidebarTab(.all)
+        fixture.vm.ui.sessionSidebar.setSortMode(.recentActivity)
         fixture.vm.sessionSidebarSearchText = "ArchivedWorkload"
 
         var rendered: Set<UUID> = []
@@ -2560,7 +2561,12 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         let archivedCells = nativeCells.compactMap { $0 as? AppKitSidebarArchivedRowCellView }
 
         XCTAssertFalse(archivedCells.isEmpty, "Archived search must mount pure AppKit archived row cells")
-        XCTAssertGreaterThan(document.mountedNativeRowCount, 0)
+        let header = try XCTUnwrap(nativeCells.compactMap { $0 as? AppKitSidebarDateHeaderCellView }.first)
+        XCTAssertEqual(header.accessibilityRole(), NSAccessibility.Role(rawValue: "AXHeading"))
+        XCTAssertFalse(try XCTUnwrap(header.accessibilityLabel()).isEmpty)
+        let initialCells = try Dictionary(uniqueKeysWithValues: archivedCells.map { cell in
+            try (ObjectIdentifier(cell), XCTUnwrap(cell.rowID))
+        })
         XCTAssertFalse(rendered.isEmpty)
         XCTAssertLessThan(rendered.count, Self.rowCount)
 
@@ -2580,6 +2586,75 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
 
         XCTAssertLessThan(document.mountedRowCount, Self.rowCount / 2)
         XCTAssertGreaterThan(rendered.count, initialRendered.count)
+        let current = document.subviews.compactMap { $0 as? AppKitSidebarArchivedRowCellView }
+        XCTAssertTrue(current.contains { cell in
+            guard let priorID = initialCells[ObjectIdentifier(cell)] else { return false }
+            return cell.rowID != nil && cell.rowID != priorID
+        }, "Scrolling should rebind a previously mounted native cell")
+    }
+
+    func testArchivedPressUsesSelectionAndChecksTheLiveStashBeforeCopying() async throws {
+        let fixture = try await makeFixture(archivedCount: 2)
+        let sidebar = fixture.vm.ui.sessionSidebar
+        sidebar.setSidebarTab(.all)
+        let snapshot = try XCTUnwrap(fixture.state.promptManager.sidebarWorkspaceSnapshot)
+        let actions = AgentSidebarActiveRowActions()
+        actions.bind(agentModeVM: fixture.vm, promptManager: fixture.state.promptManager)
+        let rows = snapshot.stashedTabs.map { stashed in
+            AgentSidebarArchivedRowModel(
+                stashedID: stashed.id, tabID: stashed.tab.id, title: stashed.tab.name, isPinned: false,
+                workspaceID: snapshot.workspaceID, sessionID: stashed.tab.activeAgentSessionID,
+                creatorSessionID: nil, creatorDisplayName: nil, isSelected: true,
+                showsSelectionPresentation: true, isInteractionEnabled: true,
+                commandProgressKind: nil, metrics: .init(fontPreset: .normal)
+            )
+        }
+        let first = try XCTUnwrap(rows.first)
+        let second = try XCTUnwrap(rows.dropFirst().first)
+        let workspaceID = try XCTUnwrap(first.workspaceID)
+        let order = rows.map(\.identity)
+        actions.recordRender(workspaceID: workspaceID, renderedSelectionOrder: order)
+        XCTAssertTrue(try actions.isCurrentArchivedSessionID(XCTUnwrap(first.sessionID), for: first))
+        XCTAssertFalse(try actions.isCurrentArchivedSessionID(XCTUnwrap(second.sessionID), for: first))
+
+        sidebar.selectAll(renderedOrder: order, workspaceID: workspaceID)
+        XCTAssertEqual(sidebar.selectionState.selectedIdentities, Set(order))
+        let cell = AppKitSidebarArchivedRowCellView()
+        cell.configure(
+            rowID: .archivedRow(second.stashedID), width: 280, renderKey: .archivedRow(model: second),
+            content: .archivedRow(model: second, fontPreset: .normal, actions: actions)
+        )
+        XCTAssertTrue(cell.accessibilityPerformPress())
+        XCTAssertEqual(sidebar.selectionState.selectedIdentities, [second.identity])
+        cell.resetForReuse()
+        XCTAssertFalse(cell.accessibilityPerformPress())
+        XCTAssertEqual(sidebar.selectionState.selectedIdentities, [second.identity])
+    }
+
+    func testPendingMessageCellStopsProgressAndReplacesItsAccessibleTextOnReuse() throws {
+        let cell = AppKitSidebarMessageCellView()
+        cell.configure(
+            rowID: .ownerPending, width: 256, renderKey: .ownerPending(.normal),
+            content: .message(
+                title: "Restoring", showsProgress: true, leadingInset: 12, trailingPadding: 12,
+                verticalPadding: 4, fontPreset: .normal
+            )
+        )
+        let spinner = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSProgressIndicator }.first)
+        XCTAssertFalse(spinner.isHidden)
+        XCTAssertEqual(cell.accessibilityLabel(), "Restoring")
+        cell.resetForReuse()
+        XCTAssertTrue(spinner.isHidden)
+        cell.configure(
+            rowID: .emptyTabState, width: 256, renderKey: .emptyTabState(title: "No matches", fontPreset: .normal),
+            content: .message(
+                title: "No matches", showsProgress: false, leadingInset: 12, trailingPadding: 12,
+                verticalPadding: 4, fontPreset: .normal
+            )
+        )
+        XCTAssertEqual(cell.accessibilityLabel(), "No matches")
+        XCTAssertTrue(spinner.isHidden)
+        XCTAssertFalse(containsNSHostingView(in: cell))
     }
 
     private func containsNSHostingView(in view: NSView) -> Bool {
