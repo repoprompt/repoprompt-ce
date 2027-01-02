@@ -172,15 +172,17 @@ package extension AgentSessionDataService {
                 #if DEBUG
                     await beforeRead?()
                 #endif
-                guard FileManager.default.fileExists(atPath: fileURL.path) else { return .missing }
                 do {
+                    guard let stamp = try AgentSessionDiskWriter.FileStamp.read(fileURL, allowDirectory: false) else {
+                        return .missing
+                    }
                     let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
                     var index = try JSONDecoder().decode(AgentSessionMetadataIndex.self, from: data)
                     guard index.schemaVersion == AgentSessionMetadataIndex.currentSchemaVersion else {
                         return .schemaMismatch(entryCount: index.entries.count)
                     }
                     index.entries = index.entries.sortedForAgentSessionMetadataIndex()
-                    return .decoded(index, byteCount: data.count)
+                    return .decoded(index, byteCount: data.count, stamp: stamp)
                 } catch {
                     return .failed(String(describing: error))
                 }
@@ -213,8 +215,9 @@ package extension AgentSessionDataService {
                 }
             #endif
             return nil
-        case let .decoded(index, byteCount):
+        case let .decoded(index, byteCount, stamp):
             state.index = index
+            state.persistedStamp = stamp
             #if DEBUG
                 if let readStartMS {
                     restorePerfRecorder.log(
@@ -267,11 +270,14 @@ package extension AgentSessionDataService {
     func flushPendingMetadataIndexUpdates() async {
         let pendingTasks = metadataIndexUpdateTasksByFolder
         for (folder, taskState) in pendingTasks {
+            guard !Task.isCancelled else { return }
             taskState.task.cancel()
             await flushMetadataIndexUpdate(folder: folder, location: taskState.location, requestID: taskState.id)
         }
         for state in metadataIndexStates.values {
+            guard !Task.isCancelled else { return }
             _ = await state.pending?.result
+            guard !Task.isCancelled else { return }
             _ = await state.writing?.result
         }
     }
@@ -283,6 +289,7 @@ package extension AgentSessionDataService {
         let key = canonicalMetadataFolderKey(folder)
         guard let state = metadataIndexStates[key] else { throw WorkspaceSessionLocation.Failure.unavailable }
         state.index = index
+        state.persistedStamp = nil
         state.read = nil
         metadataIndexUpdateTasksByFolder.removeValue(forKey: key)?.task.cancel()
         if let pending = state.pending {
@@ -329,6 +336,8 @@ package extension AgentSessionDataService {
         defer {
             if !published { unlinkat(directory, temporary, 0) }
         }
+        var staged = stat()
+        let hasIdentity = fstat(descriptor, &staged) == 0
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         let cachedEncodedEntries = state.encodedEntriesByID
         let write = Task.detached(priority: .utility) {
@@ -354,6 +363,14 @@ package extension AgentSessionDataService {
         }
         state.encodedEntriesByID = encodedResult.updatedCache
         published = true
+        // If a save arrived during encoding, the cached rows already belong to
+        // a later snapshot. An unavailable or replaced file also forces a rewrite.
+        if hasIdentity, state.pending == nil, metadataIndexUpdateTasksByFolder[key] == nil,
+           let stamp = try? AgentSessionDiskWriter.FileStamp.read(destination),
+           stamp.device == staged.st_dev, stamp.inode == staged.st_ino, stamp.size == encodedResult.data.count
+        {
+            state.persistedStamp = stamp
+        }
         #if DEBUG
             metadataIndexWriteCountsByFolder[key, default: 0] += 1
             perfRecorder.increment("cleanup.metadata.writeIndex.bytes", by: byteCount)
@@ -442,6 +459,7 @@ package extension AgentSessionDataService {
         if outcome == .updatedExisting, metadataIndexUpdateDelay != nil {
             guard let state = metadataIndexStates[canonicalMetadataFolderKey(folder)] else { return }
             state.index = updated
+            state.persistedStamp = nil
             state.read = nil
             scheduleMetadataIndexUpdate(folder: folder)
         } else {
@@ -624,15 +642,13 @@ package extension AgentSessionDataService {
             let rebuildStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
         let now = Date()
-        let existingByFilename: [String: AgentSessionMetadataRecord] = {
-            guard let existingEntries = state.index?.entries else { return [:] }
-            var map: [String: AgentSessionMetadataRecord] = [:]
-            map.reserveCapacity(existingEntries.count)
-            for entry in existingEntries where map[entry.filename] == nil {
-                map[entry.filename] = entry
-            }
-            return map
-        }()
+        // Retain the existing array once. Its records can include large path and timing sets.
+        let existingEntries = state.index?.entries ?? []
+        var positionByFilename: [String: Int] = [:]
+        positionByFilename.reserveCapacity(existingEntries.count)
+        for (position, entry) in existingEntries.enumerated() where positionByFilename[entry.filename] == nil {
+            positionByFilename[entry.filename] = position
+        }
         let files = try agentSessionFiles(in: folder)
         var records: [AgentSessionMetadataRecord] = []
         var quarantinedFiles: [AgentSessionMetadataQuarantineRecord] = []
@@ -641,14 +657,8 @@ package extension AgentSessionDataService {
         for fileURL in files {
             let values = metadataResourceValues(for: fileURL)
             do {
-                // Load a lightweight stub (transcript=nil). Transcript-derived v5 fields
-                // (duration primitives, keyPaths, toolCount, activity bounds) are left empty
-                // here and computed on demand by the `history` tool — see
-                // `AgentSessionMetadataRecord.enrichingTranscriptDerivedFields(from:)`. This
-                // keeps the shared index rebuild — which feeds the agent-mode sidebar and
-                // workspace restore — from decoding every full session transcript just to
-                // precompute fields only history consumes. The save/load path still populates
-                // these fields for free for sessions touched through normal app use.
+                // Keep startup header-only. History fills missing transcript metrics
+                // on demand if the previous row no longer describes the same session.
                 let stub = try await loadAgentSessionStub(
                     from: fileURL,
                     recoverMissingMetadata: false,
@@ -661,16 +671,16 @@ package extension AgentSessionDataService {
                     observedFileModificationDate: values.modified,
                     lastIndexedAt: stub.savedAt
                 )
-                if let existing = existingByFilename[fileURL.lastPathComponent],
-                   existing.id == record.id,
-                   let size = values.size,
-                   existing.observedFileSize == size,
-                   let modified = values.modified,
-                   existing.observedFileModificationDate == modified,
-                   record.lacksTranscriptDerivedFields,
-                   !existing.lacksTranscriptDerivedFields
+                if record.lacksTranscriptDerivedFields,
+                   values.size != nil, values.modified != nil,
+                   let position = positionByFilename[record.filename]
                 {
-                    record = record.preservingTranscriptDerivedFields(from: existing)
+                    let existing = existingEntries[position]
+                    // This comparison includes identity, savedAt and both observed file attributes.
+                    let enriched = record.preservingTranscriptDerivedFields(from: existing)
+                    if !existing.lacksTranscriptDerivedFields, enriched.matchesIndexedSessionMetadata(existing) {
+                        record = enriched
+                    }
                 }
                 records.append(record)
             } catch {
@@ -694,10 +704,9 @@ package extension AgentSessionDataService {
             quarantinedFiles: quarantinedFiles
         )
         try requireCurrentIndex(state, key: key)
-        let indexFileExists = FileManager.default.fileExists(
-            atPath: metadataIndexFileURL(forAgentSessionsFolder: folder).path
-        )
-        let unchangedFromPersistedIndex = indexFileExists
+        let indexURL = metadataIndexFileURL(forAgentSessionsFolder: key)
+        let unchangedFromPersistedIndex = state.persistedStamp != nil
+            && state.persistedStamp == (try? AgentSessionDiskWriter.FileStamp.read(indexURL))
             && metadataIndexUpdateTasksByFolder[key] == nil
             && state.writing == nil
             && state.pending == nil

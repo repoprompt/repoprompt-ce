@@ -667,7 +667,7 @@ package struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         return copy
     }
 
-    package func preservingTranscriptDerivedFields(from existing: AgentSessionMetadataRecord) -> AgentSessionMetadataRecord {
+    func preservingTranscriptDerivedFields(from existing: AgentSessionMetadataRecord) -> AgentSessionMetadataRecord {
         var copy = self
         copy.firstActivityAt = existing.firstActivityAt
         copy.lastActivityAt = existing.lastActivityAt

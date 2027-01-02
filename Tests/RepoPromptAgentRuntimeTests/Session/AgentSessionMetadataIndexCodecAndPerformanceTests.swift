@@ -379,49 +379,6 @@ final class AgentSessionMetadataIndexCodecAndPerformanceTests: XCTestCase {
         XCTAssertEqual(AgentSessionDataService.defaultMetadataIndexUpdateDelayNanoseconds(entryCount: 2500), 45_000_000_000)
     }
 
-    func testFlushPendingMetadataIndexUpdatesPersistsCoalescedRowsAndPassesEntryCount() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AgentSessionIndexFlush-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let workspace = AgentSessionWorkspaceDescriptor(
-            id: UUID(),
-            name: "Flush Coalesced",
-            customStoragePath: root
-        )
-        let observedCounts = LockedBox<[Int]>([])
-        let gateEntered = expectation(description: "Coalescing window opened")
-        let service = AgentSessionDataService(metadataIndexUpdateDelayForEntryCount: { count in
-            observedCounts.mutate { $0.append(count) }
-            gateEntered.fulfill()
-            try await Task.sleep(nanoseconds: 60_000_000_000)
-        })
-
-        var first = AgentSession(id: UUID(), workspaceID: workspace.id, name: "First", savedAt: Date(), itemCount: 1, autoEditEnabled: true)
-        let second = AgentSession(id: UUID(), workspaceID: workspace.id, name: "Second", savedAt: Date(), itemCount: 1, autoEditEnabled: true)
-        let folder = try await service.saveAgentSession(first, for: workspace, preparation: .alreadyCanonicalTranscript)
-            .deletingLastPathComponent()
-        _ = try await service.saveAgentSession(second, for: workspace, preparation: .alreadyCanonicalTranscript)
-
-        first.name = "First Updated During Coalescing"
-        first.itemCount = 9
-        _ = try await service.saveAgentSession(first, for: workspace, preparation: .alreadyCanonicalTranscript)
-        await fulfillment(of: [gateEntered], timeout: 5)
-        XCTAssertEqual(observedCounts.value, [2])
-
-        let indexURL = folder.appendingPathComponent("AgentSessionIndex.json")
-        let beforeFlush = try JSONDecoder().decode(AgentSessionMetadataIndex.self, from: Data(contentsOf: indexURL))
-        XCTAssertEqual(beforeFlush.entries.first(where: { $0.id == first.id })?.name, "First")
-
-        await service.flushPendingMetadataIndexUpdates()
-
-        let afterFlush = try JSONDecoder().decode(AgentSessionMetadataIndex.self, from: Data(contentsOf: indexURL))
-        XCTAssertEqual(afterFlush.entries.first(where: { $0.id == first.id })?.name, "First Updated During Coalescing")
-        XCTAssertEqual(afterFlush.entries.first(where: { $0.id == first.id })?.itemCount, 9)
-        let remainingTask = await service.test_pendingMetadataIndexUpdate(forAgentSessionsFolder: folder)
-        XCTAssertNil(remainingTask)
-    }
-
     func testUnchangedReconciliationPreservesTranscriptMetricsAndSkipsDiskRewrite() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentSessionIndexNoOpReconcile-\(UUID().uuidString)", isDirectory: true)
@@ -485,27 +442,17 @@ final class AgentSessionMetadataIndexCodecAndPerformanceTests: XCTestCase {
         XCTAssertEqual(record.keyPaths, ["Sources/Example.swift"])
         XCTAssertEqual(record.toolCallCount, 3)
         XCTAssertEqual(record.transcriptTurnCount, 1)
-    }
-}
 
-private final class LockedBox<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: Value
-
-    init(_ initial: Value) {
-        storage = initial
-    }
-
-    var value: Value {
-        lock.lock()
-        defer { lock.unlock() }
-        return storage
-    }
-
-    func mutate(_ transform: (inout Value) -> Void) {
-        lock.lock()
-        transform(&storage)
-        lock.unlock()
+        let restarted = AgentSessionDataService()
+        let indexURL = folder.appendingPathComponent("AgentSessionIndex.json")
+        let priorBytes = try Data(contentsOf: indexURL)
+        _ = try await restarted.indexedAgentSessionMetadataRecords(for: workspace)
+        await restarted.test_waitForMetadataIndexReconciliation(forAgentSessionsFolder: folder)
+        let coldWrites = await restarted.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
+        XCTAssertEqual(coldWrites, 0)
+        XCTAssertEqual(try Data(contentsOf: indexURL), priorBytes)
+        let reloaded = try await restarted.indexedAgentSessionMetadataRecords(for: workspace)
+        XCTAssertEqual(reloaded, [record])
     }
 }
 

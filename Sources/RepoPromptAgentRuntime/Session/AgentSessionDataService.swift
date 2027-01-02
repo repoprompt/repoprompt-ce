@@ -100,7 +100,7 @@ package actor AgentSessionDataService {
     enum MetadataIndexDiskReadOutcome {
         case missing
         case schemaMismatch(entryCount: Int)
-        case decoded(AgentSessionMetadataIndex, byteCount: Int)
+        case decoded(AgentSessionMetadataIndex, byteCount: Int, stamp: AgentSessionDiskWriter.FileStamp)
         case failed(String)
     }
 
@@ -125,6 +125,9 @@ package actor AgentSessionDataService {
         }
 
         var index: AgentSessionMetadataIndex?
+        // Only a decoded or successfully published snapshot can suppress a rebuild write.
+        // Newer rows in memory can outlive a failed or deferred publication.
+        var persistedStamp: AgentSessionDiskWriter.FileStamp?
         var encodedEntriesByID: [UUID: CachedEncodedMetadataEntry] = [:]
         var read: Task<MetadataIndexDiskReadOutcome, Never>?
         var writing: Task<Void, Error>?
