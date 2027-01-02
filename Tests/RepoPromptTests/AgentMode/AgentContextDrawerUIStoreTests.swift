@@ -546,7 +546,7 @@ final class AgentContextFileBrowseModelTests: XCTestCase {
         model.focusPreviousRow()
         refresh()
         XCTAssertEqual(model.focusTarget, .row(.file(file.id)))
-        XCTAssertTrue(window.firstResponder === list)
+        XCTAssertTrue(window.firstResponder === list.browseDocumentView)
         let cell = try XCTUnwrap(list.browseDocumentView.subviews.first { $0.toolTip == file.projectedDisplayPath })
         let checkbox = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSButton }.first { !$0.isHidden })
         XCTAssertTrue(checkbox.isEnabled)
@@ -562,12 +562,16 @@ final class AgentContextFileBrowseModelTests: XCTestCase {
         XCTAssertTrue(checkbox.isEnabled)
         XCTAssertTrue(window.firstResponder === editor)
 
-        XCTAssertTrue(window.makeFirstResponder(list))
+        model.setFocusTarget(.search)
+        refresh()
+        model.focusPreviousRow()
+        refresh()
+        XCTAssertTrue(window.firstResponder === list.browseDocumentView)
         let space = try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
             context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49
         ))
-        list.keyDown(with: space)
+        window.firstResponder?.keyDown(with: space)
         XCTAssertTrue(model.pendingMutationIdentities.contains(identity))
         XCTAssertTrue(window.makeFirstResponder(editor))
         try await AsyncTestWait.waitUntil("focused file added") { model.pendingMutationIdentities.isEmpty }

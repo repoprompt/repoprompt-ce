@@ -184,8 +184,8 @@ private final class AppKitContextBrowseRowCellView: NSView {
     }
 
     private func focusList() {
-        guard let list = enclosingScrollView else { return }
-        window?.makeFirstResponder(list)
+        guard let document = enclosingScrollView?.documentView else { return }
+        window?.makeFirstResponder(document)
     }
 
     func resetForReuse() {
@@ -647,6 +647,52 @@ final class AppKitContextBrowseDocumentView: NSView {
 
     override var isFlipped: Bool {
         true
+    }
+
+    /// NSScrollView forwards focus to its document. Handle keyboard navigation
+    /// here so AppKit can deliver real key events after leaving Search.
+    override var acceptsFirstResponder: Bool {
+        model != nil
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard let model else {
+            super.keyDown(with: event)
+            return
+        }
+        if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            super.keyDown(with: event)
+            return
+        }
+        switch event.keyCode {
+        case 126: // up arrow
+            model.focusPreviousRow()
+        case 125: // down arrow
+            model.focusNextRow()
+        case 123: // left arrow
+            if case let .row(nodeID) = model.focusTarget,
+               model.expandedNodeIDs.contains(nodeID)
+            {
+                model.toggleExpansion(nodeID)
+            }
+        case 124: // right arrow
+            if case let .row(nodeID) = model.focusTarget,
+               !model.expandedNodeIDs.contains(nodeID)
+            {
+                switch nodeID {
+                case .root, .folder:
+                    model.toggleExpansion(nodeID)
+                case .file, .searchRootHeader, .searchDirectoryHeader:
+                    break
+                }
+            }
+        case 49: // space
+            if !model.toggleFocusedRow() { super.keyDown(with: event) }
+        case 53: // escape
+            model.clearQueryOrEnd()
+        default:
+            super.keyDown(with: event)
+        }
     }
 
     func update(
@@ -1158,10 +1204,6 @@ final class AppKitContextBrowseScrollView: NSScrollView {
     private var lastFocusedNodeID: AgentContextFileBrowseNodeID?
     private var previousFocusTarget: AgentContextFileBrowseFocusTarget?
 
-    override var acceptsFirstResponder: Bool {
-        true
-    }
-
     init() {
         super.init(frame: .zero)
         hasVerticalScroller = true
@@ -1200,46 +1242,6 @@ final class AppKitContextBrowseScrollView: NSScrollView {
         // SwiftUI `HoverEventDispatcher` → `platformViewHitTest` traversals.
     }
 
-    override func keyDown(with event: NSEvent) {
-        guard let model = browseDocumentView.model else {
-            super.keyDown(with: event)
-            return
-        }
-        if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
-            super.keyDown(with: event)
-            return
-        }
-        switch event.keyCode {
-        case 126: // up arrow
-            model.focusPreviousRow()
-        case 125: // down arrow
-            model.focusNextRow()
-        case 123: // left arrow
-            if case let .row(nodeID) = model.focusTarget,
-               model.expandedNodeIDs.contains(nodeID)
-            {
-                model.toggleExpansion(nodeID)
-            }
-        case 124: // right arrow
-            if case let .row(nodeID) = model.focusTarget,
-               !model.expandedNodeIDs.contains(nodeID)
-            {
-                switch nodeID {
-                case .root, .folder:
-                    model.toggleExpansion(nodeID)
-                case .file, .searchRootHeader, .searchDirectoryHeader:
-                    break
-                }
-            }
-        case 49: // space
-            if !model.toggleFocusedRow() { super.keyDown(with: event) }
-        case 53: // escape
-            model.clearQueryOrEnd()
-        default:
-            super.keyDown(with: event)
-        }
-    }
-
     override func layout() {
         super.layout()
         let size = contentView.bounds.size
@@ -1263,7 +1265,7 @@ final class AppKitContextBrowseScrollView: NSScrollView {
         // Only arrow navigation out of Search transfers focus here. A remembered row is
         // not a request to take first responder back from the composer during a refresh.
         if previousFocusTarget == .search, case .row = model.focusTarget {
-            window?.makeFirstResponder(self)
+            window?.makeFirstResponder(browseDocumentView)
         }
         previousFocusTarget = model.focusTarget
         scrollFocusedNodeIfNeeded()
