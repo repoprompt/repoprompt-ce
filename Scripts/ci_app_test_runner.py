@@ -101,38 +101,50 @@ def validate_shard_args(shard_count: int, shard_index: int) -> None:
 
 
 # Advisory selected-suite wall times, rounded UP to integer milliseconds, paired
-# with the method count from that same complete observation. Maxima >=30s from
-# verified root receipts in runs 43568173216 (2760) and 43582965646 (3f6),
-# macos-26 / Xcode_26.6 developer directory. Artifacts: old shards 14105284054, 14105511182,
-# 14105747618, 14105710910; new 14111910326, 14110674402, 14110074931,
-# 14111078504. Interrupted suites supply NO new timing observation.
-# These 20 owners cover ~65% of the observed per-owner worst body cost; a full
-# timing database is unnecessary. Refresh only from reviewed complete receipts.
+# with the method count from that same complete observation. Maxima >=25s from
+# verified root receipts in run 53182704770 (5677516e1), macos-26 / Xcode_26.6
+# developer directory. Artifacts: shard-execution-{1,2}-53182704770-2 and
+# shard-execution-{3,4}-53182704770-1. Use each named suite's wall time.
+# Exclude interrupted suites and suites with skips from timing samples.
+# These 32 owners cover 68.4% of the sampled wall time. Refresh only from
+# reviewed complete receipts.
 # Unknown/renamed owners use 250ms/method; stale or same-count changed suites can
 # still be underestimated. The conservative fallback may exceed a measured row.
 # Estimates NEVER select/skip tests or relax deadlines
 # or coverage. No clock, environment, cache, or network input may change the plan.
 SLOW_SUITE_ESTIMATES = (
-    ('RepoPromptTests.AgentQuietCheckInModelTests', 78959, 1),
-    ('RepoPromptTests.AgentRunStartBudgetTests', 55797, 8),
-    ('RepoPromptTests.AgentSessionHandoffWorktreeBindingTests', 35543, 20),
-    ('RepoPromptTests.AgentSessionLaneFirstSaveTests', 33775, 48),
-    ('RepoPromptTests.AgentSessionLinkHandoffInheritanceTests', 77736, 113),
-    ('RepoPromptTests.AgentSessionLinkLiveDiscoveryTests', 75888, 36),
-    ('RepoPromptTests.AgentSessionLinkRuntimeBridgeTests', 57199, 236),
-    ('RepoPromptTests.AgentSessionTargetOperationAuthorizationTests', 43651, 31),
-    ('RepoPromptTests.AgentSidebarRowInvalidationTests', 286943, 11),
-    ('RepoPromptTests.AgentWorktreeBindingAdmissionTests', 185874, 65),
-    ('RepoPromptTests.CodexAppServerFramingTests', 30126, 3),
-    ('RepoPromptTests.CodexResumeWedgeCommitTests', 49730, 80),
-    ('RepoPromptTests.ContextBuilderMultiRootDiscoveryTests', 64875, 36),
-    ('RepoPromptTests.MCPExportWatchdogIntegrationTests', 59961, 44),
-    ('RepoPromptTests.SessionAdminInventoryReadTests', 271613, 76),
-    ('RepoPromptTests.SessionAdminWorktreeRecoveryTests', 265402, 36),
-    ('RepoPromptVCSTests.VCSServiceSharedWorktreeListingTests', 34639, 22),
-    ('RepoPromptTests.WorkspaceRootCatalogDeltaTests', 262369, 6),
-    ('RepoPromptTests.WorktreeBindingProviderRegressionTests', 132446, 33),
-    ('RepoPromptWorkspaceContextTests.WorkspaceCodemapGraphIncrementalIndexOwningTests', 32280, 8),
+    ('RepoPromptCodexProviderTests.CodexAppServerTransportOwnerTests', 26334, 5),
+    ('RepoPromptTests.AgentRepromptSubmissionTests', 35354, 73),
+    ('RepoPromptTests.AgentRunMCPToolServiceRespondDiagnosticsTests', 28044, 14),
+    ('RepoPromptTests.AgentRunStartBudgetTests', 60169, 8),
+    ('RepoPromptTests.AgentSavedSessionRuntimeLoadingTests', 168330, 25),
+    ('RepoPromptTests.AgentSessionHandoffWorktreeBindingTests', 51116, 25),
+    ('RepoPromptTests.AgentSessionLaneFirstSaveTests', 35365, 52),
+    ('RepoPromptTests.AgentSessionLinkCatalogScaleTests', 26964, 1),
+    ('RepoPromptTests.AgentSessionLinkCodexPromptAdapterTests', 29029, 77),
+    ('RepoPromptTests.AgentSessionLinkExecutionRuntimeTests', 43522, 107),
+    ('RepoPromptTests.AgentSessionLinkHandoffInheritanceTests', 70162, 134),
+    ('RepoPromptTests.AgentSessionLinkRuntimeBridgeTests', 31462, 229),
+    ('RepoPromptTests.AgentSessionTargetOperationAuthorizationTests', 175256, 68),
+    ('RepoPromptTests.AgentSidebarRowInvalidationTests', 217891, 13),
+    ('RepoPromptTests.AgentWorktreeBindingAdmissionTests', 208370, 69),
+    ('RepoPromptTests.AgentWorktreeCanonicalAdmissionTests', 28933, 10),
+    ('RepoPromptTests.CodemapAutomaticSelectionGraphNativeTests', 35955, 25),
+    ('RepoPromptTests.CodexAppServerFramingTests', 34275, 5),
+    ('RepoPromptTests.CodexResumeWedgeCommitTests', 26777, 115),
+    ('RepoPromptTests.ContextBuilderMultiRootDiscoveryTests', 74533, 42),
+    ('RepoPromptTests.ContextBuilderWorkspaceReadinessTests', 27876, 26),
+    ('RepoPromptTests.MCPExportWatchdogIntegrationTests', 55372, 84),
+    ('RepoPromptTests.MCPStateSubscriptionTests', 26922, 31),
+    ('RepoPromptTests.NewWindowInitialSelectionTests', 29573, 161),
+    ('RepoPromptTests.OracleGroupCancellationAdapterTests', 67291, 33),
+    ('RepoPromptTests.RemoteMutationBehaviorTests', 55119, 20),
+    ('RepoPromptTests.SessionAdminInventoryReadTests', 236204, 85),
+    ('RepoPromptTests.SessionAdminWorktreeRecoveryTests', 210894, 36),
+    ('RepoPromptTests.WorktreeBindingProviderRegressionTests', 128058, 31),
+    ('RepoPromptVCSTests.GitDiffEngineCacheTests', 25579, 18),
+    ('RepoPromptVCSTests.VCSServiceSharedWorktreeListingTests', 28762, 22),
+    ('RepoPromptWorkspaceContextTests.WorkspaceCodemapGraphIncrementalIndexOwningTests', 28853, 8),
 )
 FALLBACK_METHOD_COST_MS = 250
 
@@ -1672,12 +1684,16 @@ def run_selected_suites(
                 print(f"::error::{error}", file=output, flush=True)
                 return 2
         run_token = uuid.uuid4().hex[:12]
-        # Schedule largest suites first (LPT) so slow integration suites start at t=0.
-        ordered = (
-            sorted(suites, key=lambda s: (-len(suite_methods[s]), s))
-            if suite_methods is not None
-            else list(suites)
-        )
+        # Schedule slowest suites first (LPT by weight, then method count) so
+        # low-method-count slow integration suites start at t=0 rather than tail-straggling.
+        if suite_methods is not None:
+            estimates = _validated_suite_estimates()
+            ordered = sorted(
+                suites,
+                key=lambda s: (-_suite_weight_ms(s, len(suite_methods[s]), estimates), -len(suite_methods[s]), s),
+            )
+        else:
+            ordered = list(suites)
         cancel_event = threading.Event()
         active_processes: set[subprocess.Popen] = set()
         active_lock = threading.Lock()

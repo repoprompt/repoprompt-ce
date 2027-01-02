@@ -163,8 +163,9 @@ class UnionTests(unittest.TestCase):
 
     def test_cost_plan_executor_receipts_and_verifier_agree_and_reject_legacy_partition(self):
         heavy = ['RepoPromptTests.' + name for name in (
-            'AgentSidebarRowInvalidationTests', 'SessionAdminInventoryReadTests',
-            'SessionAdminWorktreeRecoveryTests', 'WorkspaceRootCatalogDeltaTests')]
+            'AgentSidebarRowInvalidationTests', 'AgentWorktreeBindingAdmissionTests',
+            'SessionAdminInventoryReadTests', 'SessionAdminWorktreeRecoveryTests')]
+        self.assertTrue(set(heavy) <= runner._validated_suite_estimates().keys())
         cheap = [f'NewTarget.Cheap{i}' for i in range(4)]
         suites = {s: tuple(f'{s}/test{i}' for i in range(1 if s in heavy else 3))
                   for s in heavy + cheap}
