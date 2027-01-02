@@ -994,7 +994,7 @@ private struct ProvidersStepView: View {
                     onTest: { viewModel.testGrokBuild() }
                 )
 
-                if viewModel.cursorConnected {
+                if viewModel.cursorConnected || viewModel.isLoadingCursor || !(viewModel.cursorError ?? "").isEmpty {
                     CompactProviderRow(
                         name: "Cursor (Legacy)",
                         icon: "cursorarrow",

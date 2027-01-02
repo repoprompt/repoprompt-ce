@@ -181,6 +181,56 @@ final class CursorACPResolverOwnerTests: XCTestCase {
         XCTAssertTrue(reason.contains("rebranded"), "unexpected reason: \(reason)")
     }
 
+    func testUnifiedBuildOnStderrCannotProveLegacyACPSupport() async throws {
+        let directory = try makeTemporaryDirectory()
+        let executable = try makeExecutable(named: "cursor-agent", in: directory)
+        let config = CursorAgentConfig(
+            commandName: executable.path, additionalPathHints: [], includeRepoPromptMCPServer: false
+        )
+        for status: Int32 in [0, 2] {
+            let resolver = makeTestResolver(
+                environmentProvider: { _ in ["PATH": directory.path, "SHELL": "/bin/false"] },
+                supplementalPathProvider: { $0 },
+                probeRunner: { _, _, _, _ in
+                    CLIProcessRunner.Result(
+                        stdout: Data(),
+                        stderr: Data("Grok Build TUI\nACP is available via grok agent stdio".utf8),
+                        status: status, timedOut: false
+                    )
+                }
+            )
+            let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                try await resolver.probeSupport(for: config)
+            }
+            guard case let .unsupported(reason) = support else {
+                return XCTFail("Expected a Grok Build probe with status \(status) to reject legacy ACP")
+            }
+            XCTAssertTrue(reason.contains("Grok Build"), reason)
+            XCTAssertTrue(reason.contains("rebranded"), reason)
+        }
+    }
+
+    func testLegacyACPSupportSurvivesAnUpdateNotice() async throws {
+        let directory = try makeTemporaryDirectory()
+        let executable = try makeExecutable(
+            named: "cursor-agent", in: directory,
+            output: "Cursor Agent ACP support\nGrok Build is now available."
+        )
+        let resolver = makeTestResolver(
+            environmentProvider: { _ in ["PATH": directory.path, "SHELL": "/bin/false"] },
+            supplementalPathProvider: { $0 }
+        )
+        let config = CursorAgentConfig(
+            commandName: executable.path, additionalPathHints: [], includeRepoPromptMCPServer: false
+        )
+        let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            try await resolver.probeSupport(for: config)
+        }
+        guard case .supported = support else {
+            return XCTFail("Expected the existing Cursor ACP executable to remain usable: \(support)")
+        }
+    }
+
     func testInitialDiscoveryDoesNotConsumeCapabilityProbeBudget() async throws {
         try await assertDiscoveryPreservesProbeBudget(staleLegacy: false)
     }

@@ -668,14 +668,6 @@ private struct RecommendationProviderFilterPopover: View {
         viewModel.enabledRecommendationProviders == Set(RecommendationProviderKind.allCases)
     }
 
-    private var visibleProviders: [RecommendationProviderKind] {
-        RecommendationProviderKind.allCases.filter { provider in
-            guard provider == .cursor else { return true }
-            return viewModel.providerStatus?.cursorCLI != .notConfigured
-                || !viewModel.isRecommendationProviderEnabled(.cursor)
-        }
-    }
-
     private func providerLabel(for provider: RecommendationProviderKind) -> String {
         switch provider {
         case .grokBuild:
@@ -699,7 +691,7 @@ private struct RecommendationProviderFilterPopover: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                ForEach(visibleProviders) { provider in
+                ForEach(RecommendationProviderKind.allCases) { provider in
                     Toggle(
                         providerLabel(for: provider),
                         isOn: Binding(

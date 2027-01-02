@@ -50,6 +50,9 @@ package enum CursorACPLaunchResolutionError: Error, Equatable, LocalizedError {
     case unverifiedAgentAlias(String)
     case unifiedGrokBuildCLI(String)
 
+    package static let unifiedMarker = "Cursor CLI has been rebranded and unified into Grok Build"
+    package static let setupGuidance = "Connect Grok Build in Settings → CLI Providers. To migrate an existing Cursor CLI, run `cursor-agent update --channel grok`."
+
     package var errorDescription: String? {
         switch self {
         case .missingConfiguredCommand:
@@ -57,10 +60,10 @@ package enum CursorACPLaunchResolutionError: Error, Equatable, LocalizedError {
         case let .unsafeConfiguredCommand(command):
             "Refusing unsafe Cursor ACP command `\(command)`. Configure `cursor-agent` or the Cursor `agent` executable."
         case let .exactPathNotFound(command):
-            "Cursor Agent CLI was not found as a valid executable regular file for `\(command)`. Install Cursor Agent CLI or configure an absolute `cursor-agent` or `agent` path."
+            "Cursor Agent CLI was not found as a valid executable regular file for `\(command)`. Configure your existing legacy executable or use Grok Build. \(Self.setupGuidance)"
         case let .noValidLaunchCandidate(command, failures, source):
             AgentCLILaunchDiagnostics.appendFallbackEnvironmentHint(
-                to: "Cursor Agent CLI was not found as a valid executable regular file for `\(command)`. Tried: \(failures.joined(separator: "; "))",
+                to: "Cursor Agent CLI was not found as a valid executable regular file for `\(command)`. Tried: \(failures.joined(separator: "; ")). \(Self.setupGuidance)",
                 source: source
             )
         case let .environmentDiscoveryRequired(command):
@@ -72,7 +75,7 @@ package enum CursorACPLaunchResolutionError: Error, Equatable, LocalizedError {
         case let .unverifiedAgentAlias(path):
             "Refusing automatic Cursor ACP `agent` fallback because it does not resolve to a canonical `cursor-agent` executable: \(path)"
         case let .unifiedGrokBuildCLI(path):
-            "Cursor CLI has been rebranded and unified into Grok Build (found \(path)). Connect Grok Build in Settings → CLI Providers instead — it supports both Cursor and xAI accounts."
+            "\(Self.unifiedMarker) (found \(path)). Connect Grok Build in Settings → CLI Providers."
         }
     }
 }
@@ -571,28 +574,29 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
                     result = producerResult
                 }
 
-                guard !result.timedOut, result.status == 0 else {
-                    failures.append(
-                        result.timedOut
-                            ? "Cursor Agent CLI ACP preflight timed out: `\(launch.candidate.command) acp --help`."
-                            : "Cursor Agent CLI ACP preflight failed: `\(launch.candidate.command) acp --help` exited with status \(result.status)."
-                    )
+                guard !result.timedOut else {
+                    failures.append("Cursor Agent CLI ACP preflight timed out: `\(launch.candidate.command) acp --help`.")
                     continue
                 }
-
                 let stdout = String(data: result.stdout, encoding: .utf8) ?? ""
                 let stderr = String(data: result.stderr, encoding: .utf8) ?? ""
                 let combined = "\(stdout)\n\(stderr)"
+                // A unified binary can reject the legacy subcommand on stderr, or
+                // mention ACP while describing its own, incompatible entry point.
+                // Only a leading banner identifies the CLI. Legacy help can end
+                // with a Grok Build update notice.
+                if [stdout, stderr].contains(where: {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("grok build")
+                }) {
+                    failures.append(CursorACPLaunchResolutionError.unifiedGrokBuildCLI(launch.command).localizedDescription)
+                    continue
+                }
+                guard result.status == 0 else {
+                    failures.append("Cursor Agent CLI ACP preflight failed: `\(launch.candidate.command) acp --help` exited with status \(result.status).")
+                    continue
+                }
                 guard advertisesCursorACP(combined, candidate: launch.candidate) else {
-                    if combined.localizedCaseInsensitiveContains("grok build") {
-                        failures.append(
-                            CursorACPLaunchResolutionError.unifiedGrokBuildCLI(launch.command).localizedDescription
-                        )
-                    } else {
-                        failures.append(
-                            "Cursor Agent CLI ACP preflight failed: `\(launch.candidate.command) acp --help` did not prove Cursor ACP support."
-                        )
-                    }
+                    failures.append("Cursor Agent CLI ACP preflight failed: `\(launch.candidate.command) acp --help` did not prove Cursor ACP support.")
                     continue
                 }
 

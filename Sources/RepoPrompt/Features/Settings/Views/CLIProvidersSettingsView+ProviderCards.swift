@@ -823,13 +823,17 @@ extension CLIProvidersSettingsView {
         }
     }
 
+    private var connectionProgressIndicator: some View {
+        ProgressView().scaleEffect(0.6).frame(height: 16)
+    }
+
     // MARK: - Grok Build Card
 
     var grokBuildCard: some View {
         providerCard(
             title: "Grok Build (formerly Cursor)",
             subtitle: "Uses the unified Grok Build ACP runtime (`grok agent stdio`) for Agent Mode, Context Builder, and chat — supports both Grok and Cursor accounts/models. RepoPrompt MCP tools are added through the ACP session.",
-            infoURL: "https://docs.x.ai/build/overview",
+            infoURL: "https://docs.grok.com/build/whats-new",
             isConnected: viewModel.directConnectedCLIProviders.contains(.grokBuild),
             isExpanded: $isGrokBuildExpanded
         ) {
@@ -843,9 +847,7 @@ extension CLIProvidersSettingsView {
                     HStack(spacing: 8) {
                         Button(action: { testGrokBuildConnection() }) {
                             if isLoadingGrokBuild {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
+                                connectionProgressIndicator
                             } else {
                                 Label("Test Connection", systemImage: "antenna.radiowaves.left.and.right")
                             }
@@ -872,9 +874,7 @@ extension CLIProvidersSettingsView {
                     HStack(spacing: 10) {
                         Button(action: { testGrokBuildConnection() }) {
                             if isLoadingGrokBuild {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
+                                connectionProgressIndicator
                             } else {
                                 Label("Connect", systemImage: "link")
                             }
@@ -888,7 +888,7 @@ extension CLIProvidersSettingsView {
                                 .foregroundColor(.red)
                                 .fixedSize(horizontal: false, vertical: true)
                         } else {
-                            Text("Install with `curl -fsSL https://x.ai/cli/unified/install.sh | bash` or `npm i -g @xai-official/grok` (migrating from Cursor CLI? Run `cursor-agent update --channel grok`). Sign in with `grok login` (Cursor or xAI account) or a Grok API key under API Providers.")
+                            Text("Follow the [Grok Build setup guide](https://docs.grok.com/build/whats-new) or migrate an existing Cursor CLI with `cursor-agent update --channel grok`. Sign in with `grok login` or use a Grok API key under API Providers.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -910,8 +910,8 @@ extension CLIProvidersSettingsView {
     var cursorCard: some View {
         providerCard(
             title: "Cursor CLI (Legacy)",
-            subtitle: "Legacy Cursor ACP runtime (`cursor-agent`). Cursor has rebranded and unified into Grok Build.",
-            infoURL: "https://docs.x.ai/build/overview",
+            subtitle: "Use an existing `cursor-agent` installation for legacy Cursor sessions.",
+            infoURL: "https://docs.grok.com/build/whats-new",
             isConnected: viewModel.directConnectedCLIProviders.contains(.cursor),
             isExpanded: $isCursorExpanded
         ) {
@@ -921,9 +921,7 @@ extension CLIProvidersSettingsView {
                     HStack(spacing: 8) {
                         Button(action: { testCursorConnection() }) {
                             if isLoadingCursor {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
+                                connectionProgressIndicator
                             } else {
                                 Label("Test Connection", systemImage: "antenna.radiowaves.left.and.right")
                             }
@@ -945,7 +943,7 @@ extension CLIProvidersSettingsView {
                             viewModel.refreshCursorModels()
                         } label: {
                             if viewModel.isDiscoveringCursorModels {
-                                ProgressView().scaleEffect(0.6).frame(height: 16)
+                                connectionProgressIndicator
                             } else {
                                 Label("Refresh Models", systemImage: "arrow.clockwise")
                             }
@@ -970,9 +968,7 @@ extension CLIProvidersSettingsView {
                     HStack(spacing: 10) {
                         Button(action: { testCursorConnection() }) {
                             if isLoadingCursor {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
+                                connectionProgressIndicator
                             } else {
                                 Label("Connect", systemImage: "link")
                             }
@@ -1022,7 +1018,7 @@ private struct CursorLegacyMigrationBanner: View {
             Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
                 .font(.system(size: 13))
                 .foregroundColor(.orange)
-            Text("Cursor CLI is now Grok Build. Existing Cursor sessions continue to work, but new setups should connect Grok Build above (migrate your CLI with `cursor-agent update --channel grok`, then sign out of legacy Cursor CLI).")
+            Text("Keep Cursor connected for sessions that use the legacy CLI. For new sessions, connect Grok Build above. Changing providers does not migrate existing sessions.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

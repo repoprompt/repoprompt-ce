@@ -333,6 +333,46 @@ final class GrokBuildACPAgentProviderTests: XCTestCase {
     }
 
     @MainActor
+    func testMissingCLIGuidancePreservesWrappedDiscoveryDiagnostics() {
+        let path = "/tmp/Grok Build/bin/agent"
+        let cursor = CursorACPLaunchResolutionError.noValidLaunchCandidate("cursor-agent", [path], .enrichedFallback)
+        let grok = GrokBuildACPLaunchResolutionError.noValidLaunchCandidate("grok", [path], .enrichedFallback)
+        let cursorMessage = APISettingsViewModel.friendlyCursorMessage(
+            for: AIProviderError.invalidConfiguration(detail: cursor.localizedDescription)
+        )
+        let grokMessage = APISettingsViewModel.friendlyGrokBuildMessage(
+            for: AIProviderError.invalidConfiguration(detail: grok.localizedDescription)
+        )
+        for message in [cursorMessage, grokMessage] {
+            XCTAssertTrue(message.contains("cursor-agent update --channel grok"), message)
+            XCTAssertTrue(message.contains("fallback PATH"), message)
+            XCTAssertTrue(message.contains(path), message)
+            XCTAssertFalse(message.contains("Grok Build was detected"), message)
+        }
+        let unsafe = CursorACPLaunchResolutionError.unsafeConfiguredCommand(path)
+        XCTAssertEqual(
+            APISettingsViewModel.friendlyCursorMessage(
+                for: AIProviderError.invalidConfiguration(detail: unsafe.localizedDescription)
+            ),
+            unsafe.localizedDescription
+        )
+    }
+
+    @MainActor
+    func testUnifiedBuildGuidanceKeepsStaleShellPathWarning() {
+        let detected = CursorACPLaunchResolutionError.unifiedGrokBuildCLI("/tmp/agent")
+        let wrapped = CursorACPLaunchResolutionError.noValidLaunchCandidate(
+            "cursor-agent", [detected.localizedDescription], .previousCapturedFallback
+        )
+        let message = APISettingsViewModel.friendlyCursorMessage(
+            for: AIProviderError.invalidConfiguration(detail: wrapped.localizedDescription)
+        )
+        XCTAssertTrue(message.contains("Grok Build was detected"), message)
+        XCTAssertTrue(message.contains("PATH may be stale"), message)
+        XCTAssertFalse(message.contains("Tried:"), message)
+    }
+
+    @MainActor
     func testFriendlyCursorAndGrokBuildMessagesExplainRebrandAndMigration() {
         let wrappedUnified = AIProviderError.invalidConfiguration(
             detail: "Cursor Agent CLI was not found as a valid executable regular file for `cursor-agent`. Tried: /Users/me/.local/bin/agent: Cursor CLI has been rebranded and unified into Grok Build (found /Users/me/.grok/downloads/agent-host-2.0.31-macos-aarch64)."

@@ -2,6 +2,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptFoundation
 import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
@@ -1230,14 +1231,22 @@ extension APISettingsViewModel {
         Self.friendlyCursorMessage(for: error)
     }
 
+    private static func unifiedCursorMessage(_ detail: String) -> String? {
+        guard detail.contains(CursorACPLaunchResolutionError.unifiedMarker) else { return nil }
+        let guidance = "Grok Build was detected. Connect Grok Build in Settings → CLI Providers. It supports Cursor and xAI accounts."
+        for source in [ShellEnvironmentSource.enrichedFallback, .previousCapturedFallback] {
+            if let hint = AgentCLILaunchDiagnostics.fallbackEnvironmentHint(for: source), detail.contains(hint) {
+                return "\(guidance) \(hint)"
+            }
+        }
+        return guidance
+    }
+
     static func friendlyCursorMessage(for error: Error) -> String {
         if let providerError = error as? AIProviderError {
             switch providerError {
             case let .invalidConfiguration(detail):
-                if detail.localizedCaseInsensitiveContains("grok build") {
-                    return "Cursor CLI has been rebranded and unified into Grok Build (detected on this Mac). Connect Grok Build in Settings → CLI Providers — it supports both Cursor and xAI accounts."
-                }
-                return detail
+                return unifiedCursorMessage(detail) ?? detail
             case let .apiError(source):
                 return source?.localizedDescription ?? "Unknown Cursor Agent CLI error"
             default:
@@ -1246,11 +1255,10 @@ extension APISettingsViewModel {
         }
         let message = error.localizedDescription
         let lowered = message.lowercased()
-        if lowered.contains("grok build") {
-            return "Cursor CLI has been rebranded and unified into Grok Build (detected on this Mac). Connect Grok Build in Settings → CLI Providers — it supports both Cursor and xAI accounts."
-        }
+        if let guidance = unifiedCursorMessage(message) { return guidance }
+        if error is CursorACPLaunchResolutionError { return message }
         if lowered.contains("not installed") || lowered.contains("no such file") || lowered.contains("command not found") || lowered.contains("not found") {
-            return "Cursor CLI has been rebranded to Grok Build. Install Grok Build (or migrate an existing Cursor CLI with `cursor-agent update --channel grok`) and connect Grok Build in Settings → CLI Providers."
+            return "Cursor CLI was not found. \(CursorACPLaunchResolutionError.setupGuidance)"
         }
         if lowered.contains("permission denied") {
             return "Permission denied. Ensure the Cursor `cursor-agent` or `agent` executable is accessible."
@@ -1404,7 +1412,8 @@ extension APISettingsViewModel {
         let message = error.localizedDescription
         let lowered = message.lowercased()
         if lowered.contains("not installed") || lowered.contains("no such file") || lowered.contains("command not found") || lowered.contains("not found") {
-            return "Grok Build CLI (formerly Cursor CLI) was not found. Install it (https://x.ai/cli/unified/install.sh or `npm i -g @xai-official/grok`), or migrate from Cursor CLI with `cursor-agent update --channel grok`, and ensure `grok agent stdio` is available."
+            if error is GrokBuildACPLaunchResolutionError { return message }
+            return "Grok Build CLI (formerly Cursor CLI) was not found. \(GrokBuildACPLaunchResolutionError.setupGuidance)"
         }
         if lowered.contains("permission denied") {
             return "Permission denied. Ensure the `grok` executable is accessible."

@@ -179,8 +179,11 @@ struct CLIProvidersSettingsView: View {
                 claudeCompatibleBackendsSection
                 openCodeCard
                 grokBuildCard
-                if viewModel.isCursorConnected || !(viewModel.cursorError ?? "").isEmpty {
+                if viewModel.isCursorConnected || isCursorExpanded || isLoadingCursor || !(viewModel.cursorError ?? "").isEmpty {
                     cursorCard
+                } else {
+                    Button("Connect an existing Cursor CLI (Legacy)") { isCursorExpanded = true }
+                        .buttonStyle(.link)
                 }
                 antigravityCard
                 devinCard
