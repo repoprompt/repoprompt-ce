@@ -2540,6 +2540,55 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         XCTAssertTrue(lookups.isEmpty, "A viewport pass over retained rows must reuse their oversight facts")
     }
 
+    func testArchivedRowsAndDateHeadersRenderAsPureAppKitNativeCellsWithoutNSHostingView() async throws {
+        let fixture = try await makeFixture(archivedCount: Self.rowCount)
+        fixture.vm.ui.sessionSidebar.setSidebarTab(.all)
+        fixture.vm.sessionSidebarSearchText = "ArchivedWorkload"
+
+        var rendered: Set<UUID> = []
+        AgentSidebarRowRenderProbe.onStashedRowBody = { rendered.insert($0) }
+        defer { AgentSidebarRowRenderProbe.onStashedRowBody = nil }
+
+        let host = NSHostingView(rootView: sidebar(for: fixture.state, tabID: fixture.tabs[0].id))
+        host.frame = fixture.host.frame
+        host.layoutSubtreeIfNeeded()
+
+        let scrollView = try XCTUnwrap(findAppKitSidebarScrollView(in: host))
+        let document = scrollView.sidebarDocumentView
+        let nativeCells = document.subviews.compactMap { $0 as? any AppKitSidebarCellView }
+            .filter { $0.cellKind != .hosted }
+        let archivedCells = nativeCells.compactMap { $0 as? AppKitSidebarArchivedRowCellView }
+
+        XCTAssertFalse(archivedCells.isEmpty, "Archived search must mount pure AppKit archived row cells")
+        XCTAssertGreaterThan(document.mountedNativeRowCount, 0)
+        XCTAssertFalse(rendered.isEmpty)
+        XCTAssertLessThan(rendered.count, Self.rowCount)
+
+        for cell in nativeCells {
+            XCTAssertFalse(
+                containsNSHostingView(in: cell),
+                "Pure AppKit sidebar cells must not embed any NSHostingView"
+            )
+        }
+
+        // Scroll deeper into archived results and confirm native cell recycling + bounded mount count.
+        let initialRendered = rendered
+        let targetY = max(0, (document.frame.height - scrollView.contentView.bounds.height) / 2)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scrollView.reconcileViewport()
+
+        XCTAssertLessThan(document.mountedRowCount, Self.rowCount / 2)
+        XCTAssertGreaterThan(rendered.count, initialRendered.count)
+    }
+
+    private func containsNSHostingView(in view: NSView) -> Bool {
+        if String(describing: type(of: view)).contains("NSHosting") {
+            return true
+        }
+        return view.subviews.contains { containsNSHostingView(in: $0) }
+    }
+
     private func findAppKitSidebarScrollView(in view: NSView) -> AppKitSidebarScrollView? {
         if let match = view as? AppKitSidebarScrollView {
             return match

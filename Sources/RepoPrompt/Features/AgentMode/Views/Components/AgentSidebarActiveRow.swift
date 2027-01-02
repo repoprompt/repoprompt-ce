@@ -670,34 +670,3 @@ struct AgentSidebarArchivedRowModel: Equatable {
         .archived(stashedTabID: stashedID, tabID: tabID)
     }
 }
-
-struct AgentSidebarArchivedRow: View, Equatable {
-    let stashed: StashedTab
-    let model: AgentSidebarArchivedRowModel
-    let actions: AgentSidebarActiveRowActions
-
-    static func == (lhs: AgentSidebarArchivedRow, rhs: AgentSidebarArchivedRow) -> Bool {
-        lhs.model == rhs.model && lhs.actions === rhs.actions
-    }
-
-    var body: some View {
-        let model = model
-        let actions = actions
-        AgentStashedSessionRow(
-            stashed: stashed,
-            createdByLabel: model.creatorDisplayName,
-            onOpenCreator: { actions.openArchivedCreator(model) },
-            isSelected: model.isSelected,
-            showsSelectionPresentation: model.showsSelectionPresentation,
-            isInteractionEnabled: model.isInteractionEnabled,
-            commandProgressKind: model.commandProgressKind,
-            onSelectionGesture: { gesture in
-                actions.handleArchivedSelectionGesture(gesture, model: model)
-            },
-            onRestore: { actions.restoreArchived(model) },
-            onDelete: { actions.deleteArchived(model) },
-            sessionIDCopyAction: .systemClipboard(sessionID: model.sessionID),
-            metrics: model.metrics
-        )
-    }
-}

@@ -129,20 +129,70 @@ enum AppKitSidebarRowDescriptor {
 // MARK: - Cell Provider
 
 @MainActor
-struct AppKitSidebarCellBuildResult {
-    let renderKey: AppKitSidebarCellRenderKey
-    let view: () -> AnyView
-    let activeAppearance: (occurrenceID: AgentSidebarActiveOccurrenceID, session: AgentModeViewModel.SidebarSession, renderedFacts: AgentSidebarRowOversightFacts)?
+enum AppKitSidebarCellContent {
+    case hosted(() -> AnyView)
+    case dateHeader(title: String, isFirst: Bool, fontPreset: FontScalePreset)
+    case message(
+        title: String,
+        showsProgress: Bool,
+        leadingInset: CGFloat,
+        trailingPadding: CGFloat,
+        verticalPadding: CGFloat,
+        fontPreset: FontScalePreset
+    )
+    case archivedRow(
+        model: AgentSidebarArchivedRowModel,
+        fontPreset: FontScalePreset,
+        actions: AgentSidebarActiveRowActions
+    )
+
+    var cellKind: AppKitSidebarCellKind {
+        switch self {
+        case .hosted: .hosted
+        case .dateHeader: .dateHeader
+        case .message: .message
+        case .archivedRow: .archivedRow
+        }
+    }
 }
 
-// MARK: - Recycled Cell View
+@MainActor
+struct AppKitSidebarCellBuildResult {
+    let renderKey: AppKitSidebarCellRenderKey
+    let content: AppKitSidebarCellContent
+    let activeAppearance: (occurrenceID: AgentSidebarActiveOccurrenceID, session: AgentModeViewModel.SidebarSession, renderedFacts: AgentSidebarRowOversightFacts)?
 
-/// Reusable AppKit cell wrapping `NSHostingController<AnyView>` for a single visible sidebar row.
+    init(
+        renderKey: AppKitSidebarCellRenderKey,
+        content: AppKitSidebarCellContent,
+        activeAppearance: (occurrenceID: AgentSidebarActiveOccurrenceID, session: AgentModeViewModel.SidebarSession, renderedFacts: AgentSidebarRowOversightFacts)?
+    ) {
+        self.renderKey = renderKey
+        self.content = content
+        self.activeAppearance = activeAppearance
+    }
+
+    init(
+        renderKey: AppKitSidebarCellRenderKey,
+        view: @escaping () -> AnyView,
+        activeAppearance: (occurrenceID: AgentSidebarActiveOccurrenceID, session: AgentModeViewModel.SidebarSession, renderedFacts: AgentSidebarRowOversightFacts)?
+    ) {
+        self.renderKey = renderKey
+        content = .hosted(view)
+        self.activeAppearance = activeAppearance
+    }
+}
+
+// MARK: - Recycled Hosted Cell View
+
+/// Reusable AppKit cell wrapping `NSHostingController<AnyView>` for complex sidebar rows
+/// (active rows with drag-and-drop/oversight menus, section headers).
 /// Keeps `NSHostingController` alive across updates so mounted rows preserve native `NSView`
 /// identity (including `StableMenuContextView` during presses) and skips SwiftUI body evaluation
 /// completely whenever `lastRenderKey == renderKey`.
 @MainActor
-final class AppKitSidebarRowCellView: NSView {
+final class AppKitSidebarRowCellView: NSView, AppKitSidebarCellView {
+    let cellKind: AppKitSidebarCellKind = .hosted
     var rowID: AppKitSidebarRowID?
     var lastRenderKey: AppKitSidebarCellRenderKey?
     private var configuredWidth: CGFloat = 0
@@ -179,12 +229,13 @@ final class AppKitSidebarRowCellView: NSView {
         rowID: AppKitSidebarRowID,
         width: CGFloat,
         renderKey: AppKitSidebarCellRenderKey,
-        view: () -> AnyView
+        content: AppKitSidebarCellContent
     ) -> Bool {
         let needsUpdate = self.rowID != rowID || lastRenderKey != renderKey
         if self.rowID != rowID { lifetime &+= 1 }
         self.rowID = rowID
         if needsUpdate {
+            guard case let .hosted(view) = content else { return false }
             lastRenderKey = renderKey
             configuredWidth = width
             // Preserve a press on an updated row, but never reuse its local state for a new occupant.
@@ -254,14 +305,18 @@ final class AppKitSidebarDocumentView: NSView {
     private var rowSpacing: CGFloat = 2
     private var currentWorkspaceID: UUID?
 
-    private var mountedCellsByRowID: [AppKitSidebarRowID: AppKitSidebarRowCellView] = [:]
-    private var cellPool: [AppKitSidebarRowCellView] = []
+    private var mountedCellsByRowID: [AppKitSidebarRowID: any AppKitSidebarCellView] = [:]
+    private var cellPools: [AppKitSidebarCellKind: [any AppKitSidebarCellView]] = [:]
     private var isReconciling = false
     private var contentRevision: UInt64 = 0
     private(set) var needsReconcileAfterLayout = false
 
     var mountedRowCount: Int {
         mountedCellsByRowID.count
+    }
+
+    var mountedNativeRowCount: Int {
+        mountedCellsByRowID.values.count { $0.cellKind != .hosted }
     }
 
     var totalRowCount: Int {
@@ -464,31 +519,41 @@ final class AppKitSidebarDocumentView: NSView {
                 let descriptor = rows[index]
                 let rowID = descriptor.id
                 let wasMounted = mountedCellsByRowID[rowID] != nil
-                let cell: AppKitSidebarRowCellView
-                if let existing = mountedCellsByRowID[rowID] {
-                    cell = existing
-                } else {
-                    cell = dequeueCell()
-                    mountedCellsByRowID[rowID] = cell
-                    addSubview(cell)
-                }
+                var cell = mountedCellsByRowID[rowID]
 
                 // Scrolling does not change a mounted row's model. Resolve oversight only
                 // for new rows or a new presentation, including during a measurement pass.
                 var contentChanged = false
-                if cell.contentRevision != contentRevision {
+                if cell == nil || cell?.contentRevision != contentRevision {
                     let built = buildCell(descriptor, contentWidth)
-                    contentChanged = cell.configure(
+                    let desiredKind = built.content.cellKind
+                    let resolvedCell: any AppKitSidebarCellView
+                    if let existing = cell, existing.cellKind == desiredKind {
+                        resolvedCell = existing
+                    } else {
+                        if let stale = cell {
+                            if let occurrenceID = stale.activeOccurrenceID {
+                                onActiveRowDisappeared?(occurrenceID)
+                            }
+                            stale.removeFromSuperview()
+                            recycle(stale)
+                        }
+                        resolvedCell = dequeueCell(kind: desiredKind)
+                        mountedCellsByRowID[rowID] = resolvedCell
+                        addSubview(resolvedCell)
+                    }
+                    cell = resolvedCell
+                    contentChanged = resolvedCell.configure(
                         rowID: rowID,
                         width: contentWidth,
                         renderKey: built.renderKey,
-                        view: built.view
+                        content: built.content
                     )
-                    cell.contentRevision = contentRevision
+                    resolvedCell.contentRevision = contentRevision
                     if contentChanged {
                         cellsNeedingLayout.insert(rowID)
                     }
-                    cell.activeOccurrenceID = built.activeAppearance?.occurrenceID
+                    resolvedCell.activeOccurrenceID = built.activeAppearance?.occurrenceID
                     if !wasMounted, let appearance = built.activeAppearance,
                        onActiveRowAppeared?(appearance.occurrenceID, appearance.session, appearance.renderedFacts) == true
                     {
@@ -496,6 +561,7 @@ final class AppKitSidebarDocumentView: NSView {
                     }
                 }
 
+                guard let cell else { continue }
                 if contentChanged || measuredHeightsByRowID[rowID] == nil {
                     let fallback = descriptor.estimatedHeight(fontPreset: fontPreset)
                     let measured = cell.measuredHeight(forWidth: contentWidth, fallback: fallback)
@@ -552,17 +618,28 @@ final class AppKitSidebarDocumentView: NSView {
         }
     }
 
-    private func dequeueCell() -> AppKitSidebarRowCellView {
-        if let recycled = cellPool.popLast() {
+    private func dequeueCell(kind: AppKitSidebarCellKind) -> any AppKitSidebarCellView {
+        if let recycled = cellPools[kind]?.popLast() {
             return recycled
         }
-        return AppKitSidebarRowCellView()
+        switch kind {
+        case .hosted:
+            return AppKitSidebarRowCellView()
+        case .dateHeader:
+            return AppKitSidebarDateHeaderCellView()
+        case .message:
+            return AppKitSidebarMessageCellView()
+        case .archivedRow:
+            return AppKitSidebarArchivedRowCellView()
+        }
     }
 
-    private func recycle(_ cell: AppKitSidebarRowCellView) {
+    private func recycle(_ cell: any AppKitSidebarCellView) {
         cell.resetForReuse()
-        if cellPool.count < Self.maxPooledCells {
-            cellPool.append(cell)
+        var pool = cellPools[cell.cellKind] ?? []
+        if pool.count < Self.maxPooledCells {
+            pool.append(cell)
+            cellPools[cell.cellKind] = pool
         }
     }
 }
