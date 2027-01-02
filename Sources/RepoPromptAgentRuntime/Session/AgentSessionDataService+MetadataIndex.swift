@@ -242,13 +242,14 @@ package extension AgentSessionDataService {
         let location = metadataLocationsByFolder[key]
         guard metadataIndexUpdateTasksByFolder[key] == nil,
               let delay = metadataIndexUpdateDelay else { return }
+        let entryCount = metadataIndexStates[key]?.index?.entries.count ?? 0
         let id = UUID()
         let task = Task(priority: .utility) { [weak self] in
-            do { try await delay() } catch { return }
+            do { try await delay(entryCount) } catch { return }
             guard !Task.isCancelled else { return }
             await self?.flushMetadataIndexUpdate(folder: key, location: location, requestID: id)
         }
-        metadataIndexUpdateTasksByFolder[key] = MetadataIndexUpdateTask(id: id, task: task)
+        metadataIndexUpdateTasksByFolder[key] = MetadataIndexUpdateTask(id: id, location: location, task: task)
     }
 
     private func flushMetadataIndexUpdate(folder: URL, location: WorkspaceSessionLocation?, requestID: UUID) async {
@@ -259,6 +260,20 @@ package extension AgentSessionDataService {
         // A failed derived-index write never invalidates the durable session file. A later
         // update or first-process reconciliation retries it, without an unbounded retry loop.
         try? await writeMetadataIndex(index, folder: folder)
+    }
+
+    /// Flushes all pending coalesced metadata index updates (e.g. during graceful app shutdown)
+    /// while preserving per-folder workspace location validation.
+    func flushPendingMetadataIndexUpdates() async {
+        let pendingTasks = metadataIndexUpdateTasksByFolder
+        for (folder, taskState) in pendingTasks {
+            taskState.task.cancel()
+            await flushMetadataIndexUpdate(folder: folder, location: taskState.location, requestID: taskState.id)
+        }
+        for state in metadataIndexStates.values {
+            _ = await state.pending?.result
+            _ = await state.writing?.result
+        }
     }
 
     /// At most one snapshot per folder is being encoded, with one more waiting for it.
@@ -609,6 +624,15 @@ package extension AgentSessionDataService {
             let rebuildStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
         let now = Date()
+        let existingByFilename: [String: AgentSessionMetadataRecord] = {
+            guard let existingEntries = state.index?.entries else { return [:] }
+            var map: [String: AgentSessionMetadataRecord] = [:]
+            map.reserveCapacity(existingEntries.count)
+            for entry in existingEntries where map[entry.filename] == nil {
+                map[entry.filename] = entry
+            }
+            return map
+        }()
         let files = try agentSessionFiles(in: folder)
         var records: [AgentSessionMetadataRecord] = []
         var quarantinedFiles: [AgentSessionMetadataQuarantineRecord] = []
@@ -630,15 +654,25 @@ package extension AgentSessionDataService {
                     recoverMissingMetadata: false,
                     persistRecoveredMetadata: false
                 )
-                records.append(
-                    AgentSessionMetadataRecord.record(
-                        from: stub,
-                        fileURL: fileURL,
-                        observedFileSize: values.size,
-                        observedFileModificationDate: values.modified,
-                        lastIndexedAt: now
-                    )
+                var record = AgentSessionMetadataRecord.record(
+                    from: stub,
+                    fileURL: fileURL,
+                    observedFileSize: values.size,
+                    observedFileModificationDate: values.modified,
+                    lastIndexedAt: stub.savedAt
                 )
+                if let existing = existingByFilename[fileURL.lastPathComponent],
+                   existing.id == record.id,
+                   let size = values.size,
+                   existing.observedFileSize == size,
+                   let modified = values.modified,
+                   existing.observedFileModificationDate == modified,
+                   record.lacksTranscriptDerivedFields,
+                   !existing.lacksTranscriptDerivedFields
+                {
+                    record = record.preservingTranscriptDerivedFields(from: existing)
+                }
+                records.append(record)
             } catch {
                 quarantinedFiles.append(
                     AgentSessionMetadataQuarantineRecord(
@@ -652,14 +686,31 @@ package extension AgentSessionDataService {
             }
         }
 
+        let sortedEntries = records.sortedForAgentSessionMetadataIndex()
         let index = AgentSessionMetadataIndex(
             generatedAt: now,
             lastReconciledAt: now,
-            entries: records.sortedForAgentSessionMetadataIndex(),
+            entries: sortedEntries,
             quarantinedFiles: quarantinedFiles
         )
         try requireCurrentIndex(state, key: key)
-        try? await writeMetadataIndex(index, folder: folder)
+        let indexFileExists = FileManager.default.fileExists(
+            atPath: metadataIndexFileURL(forAgentSessionsFolder: folder).path
+        )
+        let unchangedFromPersistedIndex = indexFileExists
+            && metadataIndexUpdateTasksByFolder[key] == nil
+            && state.writing == nil
+            && state.pending == nil
+            && state.index.map { existing in
+                existing.entries.count == sortedEntries.count
+                    && existing.quarantinedFiles == quarantinedFiles
+                    && zip(existing.entries, sortedEntries).allSatisfy { $0.matchesIndexedSessionMetadata($1) }
+            } == true
+        if unchangedFromPersistedIndex {
+            state.index?.lastReconciledAt = now
+        } else {
+            try? await writeMetadataIndex(index, folder: folder)
+        }
         try requireCurrentIndex(state, key: key)
         metadataIndexReconciledThisProcess.insert(key)
         #if DEBUG

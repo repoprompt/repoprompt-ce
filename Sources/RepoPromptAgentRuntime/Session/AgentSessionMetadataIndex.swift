@@ -571,7 +571,7 @@ package struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         fileURL: URL,
         observedFileSize: Int64?,
         observedFileModificationDate: Date?,
-        lastIndexedAt: Date = Date()
+        lastIndexedAt: Date? = nil
     ) -> AgentSessionMetadataRecord {
         let turns = session.transcript?.turns ?? []
         let aggregatedKeyPaths = Self.computeKeyPaths(from: turns)
@@ -613,7 +613,7 @@ package struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             serializationVersion: session.serializationVersion,
             observedFileSize: observedFileSize,
             observedFileModificationDate: observedFileModificationDate,
-            lastIndexedAt: lastIndexedAt,
+            lastIndexedAt: lastIndexedAt ?? session.savedAt,
             firstActivityAt: activityBounds.first,
             lastActivityAt: activityBounds.last,
             keyPaths: aggregatedKeyPaths,
@@ -664,6 +664,18 @@ package struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         copy.interActiveIntervalGapSeconds = primitives.gapSeconds
         copy.toolCallCount = Self.computeToolCallCount(from: turns)
         copy.transcriptTurnCount = turns.count
+        return copy
+    }
+
+    package func preservingTranscriptDerivedFields(from existing: AgentSessionMetadataRecord) -> AgentSessionMetadataRecord {
+        var copy = self
+        copy.firstActivityAt = existing.firstActivityAt
+        copy.lastActivityAt = existing.lastActivityAt
+        copy.keyPaths = existing.keyPaths
+        copy.coveredTurnDurationSeconds = existing.coveredTurnDurationSeconds
+        copy.interActiveIntervalGapSeconds = existing.interActiveIntervalGapSeconds
+        copy.toolCallCount = existing.toolCallCount
+        copy.transcriptTurnCount = existing.transcriptTurnCount
         return copy
     }
 

@@ -381,6 +381,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         guard !Task.isCancelled else { return }
         await WindowStatesManager.shared.shutdownAllAgentSessions()
         guard !Task.isCancelled else { return }
+        await AgentSessionDataService.shared.flushPendingMetadataIndexUpdates()
+        guard !Task.isCancelled else { return }
         await WindowStatesManager.shared.stopAllServers()
         await shutdownDomainRuntimeForTermination()
         guard !Task.isCancelled else { return }

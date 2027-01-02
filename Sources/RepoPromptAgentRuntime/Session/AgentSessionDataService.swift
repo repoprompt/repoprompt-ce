@@ -25,10 +25,25 @@ package enum AgentSessionDataError: Error {
 
 /// An actor that reads/writes AgentSessions from each workspace's "AgentSessions" folder.
 package actor AgentSessionDataService {
+    /// Bounded coalescing delay for existing-row metadata index updates, scaled by entry count so
+    /// small workspaces flush promptly (5s) while multi-megabyte indexes avoid multi-gigabyte SSD
+    /// write amplification during active streaming runs. Individual session files remain durable,
+    /// and new membership / deletions still flush immediately.
+    package static func defaultMetadataIndexUpdateDelayNanoseconds(entryCount: Int) -> UInt64 {
+        switch entryCount {
+        case ..<250: 5_000_000_000
+        case 250 ..< 1000: 15_000_000_000
+        case 1000 ..< 2500: 30_000_000_000
+        default: 45_000_000_000
+        }
+    }
+
     /// The session file is the durable authority. Existing index rows may lag by one
     /// fixed window; new membership and removals remain immediately discoverable.
-    package static let shared = AgentSessionDataService(metadataIndexUpdateDelay: {
-        try await Task.sleep(nanoseconds: 5_000_000_000)
+    package static let shared = AgentSessionDataService(metadataIndexUpdateDelayForEntryCount: { entryCount in
+        try await Task.sleep(
+            nanoseconds: AgentSessionDataService.defaultMetadataIndexUpdateDelayNanoseconds(entryCount: entryCount)
+        )
     })
 
     /// Caller-supplied authority fence evaluated at the destructive commit point, after admission
@@ -75,9 +90,10 @@ package actor AgentSessionDataService {
         let delaySeconds: TimeInterval
     }
 
-    let metadataIndexUpdateDelay: (@Sendable () async throws -> Void)?
+    let metadataIndexUpdateDelay: (@Sendable (Int) async throws -> Void)?
     struct MetadataIndexUpdateTask {
         let id: UUID
+        let location: WorkspaceSessionLocation?
         let task: Task<Void, Never>
     }
 
@@ -125,7 +141,19 @@ package actor AgentSessionDataService {
         metadataIndexUpdateDelay: (@Sendable () async throws -> Void)? = nil,
         runtimeDelegate: (any AgentSessionDataServiceRuntimeDelegate)? = nil
     ) {
-        self.metadataIndexUpdateDelay = metadataIndexUpdateDelay
+        if let metadataIndexUpdateDelay {
+            self.metadataIndexUpdateDelay = { _ in try await metadataIndexUpdateDelay() }
+        } else {
+            self.metadataIndexUpdateDelay = nil
+        }
+        runtimeDelegateOverride = runtimeDelegate
+    }
+
+    package init(
+        metadataIndexUpdateDelayForEntryCount: (@Sendable (Int) async throws -> Void)?,
+        runtimeDelegate: (any AgentSessionDataServiceRuntimeDelegate)? = nil
+    ) {
+        metadataIndexUpdateDelay = metadataIndexUpdateDelayForEntryCount
         runtimeDelegateOverride = runtimeDelegate
     }
 
