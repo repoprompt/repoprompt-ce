@@ -151,7 +151,7 @@ struct CLIProvidersSettingsView: View {
                         .font(.title2)
                         .fontWeight(.semibold)
 
-                    Text("Primary way to add Agent Mode model support. Connect Claude Code, Codex, OpenCode, Cursor, or Devin to leverage your existing subscriptions — OpenCode can also proxy any API key.")
+                    Text("Primary way to add Agent Mode model support. Connect Claude Code, Codex, OpenCode, Grok Build (formerly Cursor), or Devin to leverage your existing subscriptions — OpenCode can also proxy any API key.")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -178,8 +178,10 @@ struct CLIProvidersSettingsView: View {
                 SubscriptionAccountsReadOnlySection()
                 claudeCompatibleBackendsSection
                 openCodeCard
-                cursorCard
                 grokBuildCard
+                if viewModel.isCursorConnected || !(viewModel.cursorError ?? "").isEmpty {
+                    cursorCard
+                }
                 antigravityCard
                 devinCard
             }

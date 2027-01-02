@@ -982,30 +982,32 @@ private struct ProvidersStepView: View {
                 )
 
                 CompactProviderRow(
-                    name: "Cursor",
-                    icon: "cursorarrow",
-                    description: "Cursor ACP runtime — Agent Mode, Context Builder, and chat via Cursor CLI",
-                    isConnected: viewModel.cursorConnected,
-                    isLoading: viewModel.isLoadingCursor,
-                    errorText: viewModel.cursorError,
-                    setupHint: "Install Cursor CLI and sign in",
-                    isRecommended: false,
-                    requiresPro: false,
-                    onTest: { viewModel.testCursor() }
-                )
-
-                CompactProviderRow(
-                    name: "Grok Build",
+                    name: "Grok Build (formerly Cursor)",
                     icon: "bolt.circle.fill",
-                    description: "xAI Grok Build ACP runtime — Agent Mode and Context Builder via `grok agent stdio`",
+                    description: "Unified Grok Build & Cursor ACP runtime — Agent Mode, Context Builder, and chat via `grok agent stdio`",
                     isConnected: viewModel.grokBuildConnected,
                     isLoading: viewModel.isLoadingGrokBuild,
                     errorText: viewModel.grokBuildError,
-                    setupHint: "Install Grok Build and run 'grok login'",
+                    setupHint: "Install Grok Build (or run 'cursor-agent update --channel grok') and run 'grok login'",
                     isRecommended: false,
                     requiresPro: false,
                     onTest: { viewModel.testGrokBuild() }
                 )
+
+                if viewModel.cursorConnected {
+                    CompactProviderRow(
+                        name: "Cursor (Legacy)",
+                        icon: "cursorarrow",
+                        description: "Legacy Cursor ACP runtime — Cursor has rebranded to Grok Build above",
+                        isConnected: viewModel.cursorConnected,
+                        isLoading: viewModel.isLoadingCursor,
+                        errorText: viewModel.cursorError,
+                        setupHint: "Migrate to Grok Build with 'cursor-agent update --channel grok'",
+                        isRecommended: false,
+                        requiresPro: false,
+                        onTest: { viewModel.testCursor() }
+                    )
+                }
 
                 CompactProviderRow(
                     name: "Google Antigravity",

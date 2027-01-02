@@ -48,6 +48,7 @@ package enum CursorACPLaunchResolutionError: Error, Equatable, LocalizedError {
     case unsafeApplicationPath(String)
     case unsafeCanonicalBasename(String)
     case unverifiedAgentAlias(String)
+    case unifiedGrokBuildCLI(String)
 
     package var errorDescription: String? {
         switch self {
@@ -70,6 +71,8 @@ package enum CursorACPLaunchResolutionError: Error, Equatable, LocalizedError {
             "Refusing Cursor ACP executable whose canonical basename is `cursor`: \(path)"
         case let .unverifiedAgentAlias(path):
             "Refusing automatic Cursor ACP `agent` fallback because it does not resolve to a canonical `cursor-agent` executable: \(path)"
+        case let .unifiedGrokBuildCLI(path):
+            "Cursor CLI has been rebranded and unified into Grok Build (found \(path)). Connect Grok Build in Settings → CLI Providers instead — it supports both Cursor and xAI accounts."
         }
     }
 }
@@ -581,9 +584,15 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
                 let stderr = String(data: result.stderr, encoding: .utf8) ?? ""
                 let combined = "\(stdout)\n\(stderr)"
                 guard advertisesCursorACP(combined, candidate: launch.candidate) else {
-                    failures.append(
-                        "Cursor Agent CLI ACP preflight failed: `\(launch.candidate.command) acp --help` did not prove Cursor ACP support."
-                    )
+                    if combined.localizedCaseInsensitiveContains("grok build") {
+                        failures.append(
+                            CursorACPLaunchResolutionError.unifiedGrokBuildCLI(launch.command).localizedDescription
+                        )
+                    } else {
+                        failures.append(
+                            "Cursor Agent CLI ACP preflight failed: `\(launch.candidate.command) acp --help` did not prove Cursor ACP support."
+                        )
+                    }
                     continue
                 }
 
@@ -841,6 +850,11 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
                 if commandSelection == .automatic,
                    launch.candidate == .agentACP
                 {
+                    if Self.isUnifiedGrokBuildExecutable(canonicalPath: launch.executableIdentity.canonicalPath) {
+                        throw CursorACPLaunchResolutionError.unifiedGrokBuildCLI(
+                            launch.executableIdentity.canonicalPath
+                        )
+                    }
                     throw CursorACPLaunchResolutionError.unverifiedAgentAlias(
                         launch.executableIdentity.canonicalPath
                     )
@@ -858,6 +872,15 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
         }
         failureRecorder(shellEnvironmentSource, candidates.count)
         throw CursorACPLaunchResolutionError.noValidLaunchCandidate(configuredCommand, failures, shellEnvironmentSource)
+    }
+
+    private static func isUnifiedGrokBuildExecutable(canonicalPath: String) -> Bool {
+        let components = canonicalPath.split(separator: "/").map { $0.lowercased() }
+        if components.contains(".grok") {
+            return true
+        }
+        guard let basename = components.last else { return false }
+        return basename == "grok" || basename.hasPrefix("grok-")
     }
 
     private func cachedLaunch(forKey key: String) -> CursorACPResolvedLaunch? {

@@ -823,12 +823,12 @@ extension CLIProvidersSettingsView {
         }
     }
 
-    // MARK: - Cursor Card
+    // MARK: - Grok Build Card
 
     var grokBuildCard: some View {
         providerCard(
-            title: "Grok Build",
-            subtitle: "Uses xAI's Grok Build ACP runtime (`grok agent stdio`) for Agent Mode and headless tasks. RepoPrompt MCP tools are added through the ACP session.",
+            title: "Grok Build (formerly Cursor)",
+            subtitle: "Uses the unified Grok Build ACP runtime (`grok agent stdio`) for Agent Mode, Context Builder, and chat — supports both Grok and Cursor accounts/models. RepoPrompt MCP tools are added through the ACP session.",
             infoURL: "https://docs.x.ai/build/overview",
             isConnected: viewModel.directConnectedCLIProviders.contains(.grokBuild),
             isExpanded: $isGrokBuildExpanded
@@ -888,7 +888,7 @@ extension CLIProvidersSettingsView {
                                 .foregroundColor(.red)
                                 .fixedSize(horizontal: false, vertical: true)
                         } else {
-                            Text("Install with `npm i -g @xai-official/grok` or the xAI installer. Authenticate with `grok login` or a Grok API key (stored under API Providers).")
+                            Text("Install with `curl -fsSL https://x.ai/cli/unified/install.sh | bash` or `npm i -g @xai-official/grok` (migrating from Cursor CLI? Run `cursor-agent update --channel grok`). Sign in with `grok login` (Cursor or xAI account) or a Grok API key under API Providers.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -899,25 +899,24 @@ extension CLIProvidersSettingsView {
     }
 
     var grokBuildModelSummary: String {
-        let options = viewModel.availableGrokBuildModelOptions
-        let count = options.count
-        if count <= 1 {
-            return "Using Grok's configured default model; dynamic model discovery will refresh in the background."
-        }
-        return count == 1 ? "1 model available." : "\(count) models available (including Default)."
+        let count = viewModel.availableGrokBuildModelOptions.count
+        return count <= 1
+            ? "Using Grok's configured default model; dynamic model discovery will refresh in the background."
+            : "\(count) models available (including Default)."
     }
 
-    // MARK: - Cursor CLI / ACP card
+    // MARK: - Cursor CLI (Legacy) / ACP card
 
     var cursorCard: some View {
         providerCard(
-            title: "Cursor CLI",
-            subtitle: "Uses Cursor's ACP runtime for Agent Mode, headless tasks, and chat. RepoPrompt MCP tools are added only for agent/headless runs.",
-            infoURL: "https://cursor.com/cli",
+            title: "Cursor CLI (Legacy)",
+            subtitle: "Legacy Cursor ACP runtime (`cursor-agent`). Cursor has rebranded and unified into Grok Build.",
+            infoURL: "https://docs.x.ai/build/overview",
             isConnected: viewModel.directConnectedCLIProviders.contains(.cursor),
             isExpanded: $isCursorExpanded
         ) {
             VStack(alignment: .leading, spacing: 12) {
+                CursorLegacyMigrationBanner()
                 if viewModel.isCursorConnected {
                     HStack(spacing: 8) {
                         Button(action: { testCursorConnection() }) {
@@ -1014,5 +1013,23 @@ extension CLIProvidersSettingsView {
         }
         let base = count == 1 ? "1 model available." : "\(count) models available."
         return hasComposer2 ? "\(base) Composer 2 is available when selected." : "\(base) Auto is the built-in fallback."
+    }
+}
+
+private struct CursorLegacyMigrationBanner: View {
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                .font(.system(size: 13))
+                .foregroundColor(.orange)
+            Text("Cursor CLI is now Grok Build. Existing Cursor sessions continue to work, but new setups should connect Grok Build above (migrate your CLI with `cursor-agent update --channel grok`, then sign out of legacy Cursor CLI).")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.08))
+        .cornerRadius(6)
     }
 }

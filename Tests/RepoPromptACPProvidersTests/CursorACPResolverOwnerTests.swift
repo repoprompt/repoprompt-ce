@@ -118,6 +118,69 @@ final class CursorACPResolverOwnerTests: XCTestCase {
         XCTAssertEqual(commands, [legacyPath, currentPath])
     }
 
+    func testAutomaticDiscoveryRecognizesUnifiedGrokBuildAgentAndReportsMigrationGuidance() async throws {
+        let root = try makeTemporaryDirectory()
+        let grokDownloads = root.appendingPathComponent(".grok/downloads", isDirectory: true)
+        let bin = root.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: grokDownloads, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let probeMarker = root.appendingPathComponent("grok-agent-probed")
+        let grokBinary = try makeExecutable(
+            named: "agent-host-2.0.31-macos-aarch64",
+            in: grokDownloads,
+            marker: probeMarker,
+            output: "Grok Build TUI"
+        )
+        try FileManager.default.createSymbolicLink(
+            at: bin.appendingPathComponent("agent"),
+            withDestinationURL: grokBinary
+        )
+        let resolver = makeTestResolver(
+            environmentProvider: { _ in ["PATH": bin.path, "SHELL": "/bin/false"] },
+            supplementalPathProvider: { $0 }
+        )
+        let config = CursorAgentConfig(additionalPathHints: [], includeRepoPromptMCPServer: false)
+
+        let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            try await resolver.probeSupport(for: config)
+        }
+
+        guard case let .unsupported(reason) = support else {
+            return XCTFail("Expected unified Grok Build agent symlink to be unsupported by legacy Cursor resolver")
+        }
+        XCTAssertTrue(reason.contains("Grok Build"), "unexpected reason: \(reason)")
+        XCTAssertTrue(reason.contains("rebranded"), "unexpected reason: \(reason)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: probeMarker.path))
+    }
+
+    func testExplicitAgentProbeAdvertisingGrokBuildReportsMigrationGuidance() async throws {
+        let directory = try makeTemporaryDirectory()
+        let executable = try makeExecutable(
+            named: "agent",
+            in: directory,
+            output: "Grok Build TUI\nUsage: agent [OPTIONS]"
+        )
+        let resolver = makeTestResolver(
+            environmentProvider: { _ in ["PATH": directory.path, "SHELL": "/bin/false"] },
+            supplementalPathProvider: { $0 }
+        )
+        let config = CursorAgentConfig(
+            commandName: executable.path,
+            additionalPathHints: [],
+            includeRepoPromptMCPServer: false
+        )
+
+        let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            try await resolver.probeSupport(for: config)
+        }
+
+        guard case let .unsupported(reason) = support else {
+            return XCTFail("Expected explicit Grok Build agent probe to be unsupported by legacy Cursor resolver")
+        }
+        XCTAssertTrue(reason.contains("Grok Build"), "unexpected reason: \(reason)")
+        XCTAssertTrue(reason.contains("rebranded"), "unexpected reason: \(reason)")
+    }
+
     func testInitialDiscoveryDoesNotConsumeCapabilityProbeBudget() async throws {
         try await assertDiscoveryPreservesProbeBudget(staleLegacy: false)
     }

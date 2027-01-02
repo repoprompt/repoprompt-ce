@@ -36,7 +36,7 @@ struct AgentDirectProviderPermissionsView: View {
     var body: some View {
         let summaries = viewModel.cachedSummaries(availability: availability)
         let connected = (summaries ?? []).filter(\.isAvailable)
-        let disconnected = (summaries ?? []).filter { !$0.isAvailable }
+        let disconnected = (summaries ?? []).filter { !$0.isAvailable && $0.providerID != .cursor }
 
         AgentPermissionSettingsGroupBox(
             title: "Provider Permissions",
