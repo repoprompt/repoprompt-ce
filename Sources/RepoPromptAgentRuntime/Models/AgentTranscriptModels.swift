@@ -1,7 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
-import RepoPromptFoundation
 
 public enum AgentTranscriptRetentionTier: String, Codable, Sendable, CaseIterable {
     case full
@@ -1034,24 +1033,12 @@ public struct AgentTranscriptCollapsedSummaryDisplay: Codable, Sendable, Equatab
         toolGroupText: String? = nil,
         status: AgentTranscriptCollapsedSummaryStatus = .neutral
     ) {
-        self.title = title.sanitizedForDisplay
+        self.title = title
         self.count = count
-        self.detailText = detailText?.sanitizedForDisplay
-        self.narrationText = narrationText?.sanitizedForDisplay
-        self.toolGroupText = toolGroupText?.sanitizedForDisplay
+        self.detailText = detailText
+        self.narrationText = narrationText
+        self.toolGroupText = toolGroupText
         self.status = status
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(
-            title: container.decode(String.self, forKey: .title),
-            count: container.decodeIfPresent(Int.self, forKey: .count),
-            detailText: container.decodeIfPresent(String.self, forKey: .detailText),
-            narrationText: container.decodeIfPresent(String.self, forKey: .narrationText),
-            toolGroupText: container.decodeIfPresent(String.self, forKey: .toolGroupText),
-            status: container.decode(AgentTranscriptCollapsedSummaryStatus.self, forKey: .status)
-        )
     }
 }
 
@@ -1100,24 +1087,8 @@ public struct AgentTranscriptClusterSummary: Codable, Sendable, Equatable {
         self.containsRunningWork = containsRunningWork
         self.containsFailure = containsFailure
         self.containsWarning = containsWarning
-        self.shortNarration = shortNarration?.sanitizedForDisplay
+        self.shortNarration = shortNarration
         self.collapsedDisplay = collapsedDisplay
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(
-            toolCount: container.decode(Int.self, forKey: .toolCount),
-            toolNames: container.decode([String].self, forKey: .toolNames),
-            toolNameCounts: container.decode([String: Int].self, forKey: .toolNameCounts),
-            toolGroups: container.decode([ClusterToolGroup].self, forKey: .toolGroups),
-            keyPaths: container.decode([String].self, forKey: .keyPaths),
-            containsRunningWork: container.decode(Bool.self, forKey: .containsRunningWork),
-            containsFailure: container.decode(Bool.self, forKey: .containsFailure),
-            containsWarning: container.decode(Bool.self, forKey: .containsWarning),
-            shortNarration: container.decodeIfPresent(String.self, forKey: .shortNarration),
-            collapsedDisplay: container.decodeIfPresent(AgentTranscriptCollapsedSummaryDisplay.self, forKey: .collapsedDisplay)
-        )
     }
 }
 

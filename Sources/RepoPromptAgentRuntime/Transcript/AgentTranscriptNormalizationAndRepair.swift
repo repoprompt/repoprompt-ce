@@ -394,6 +394,65 @@ package enum AgentTranscriptSummaryTextFormatter {
         return sanitized.count > 120 ? String(sanitized.prefix(120)) + "…" : sanitized
     }
 
+    /// Older compact spans can have only a cached summary, with no activities to rebuild
+    /// through displayNarration. Clean the presentation copy without changing saved history.
+    static func sanitizedFrozenSummary(_ summary: AgentTranscriptGroupedHistorySummary) -> AgentTranscriptGroupedHistorySummary {
+        let tools = summary.toolSummary
+        let dirtyGroups = tools?.toolGroups.contains { $0.label.utf8.contains(0) } == true
+        guard dirtyGroups || tools?.shortNarration?.utf8.contains(0) == true ||
+            needsCleaning(tools?.collapsedDisplay) || needsCleaning(summary.collapsedDisplay)
+        else { return summary }
+
+        let cleanedTools = tools.map { cluster in
+            AgentTranscriptClusterSummary(
+                toolCount: cluster.toolCount,
+                toolNames: cluster.toolNames,
+                toolNameCounts: cluster.toolNameCounts,
+                toolGroups: dirtyGroups ? cluster.toolGroups.map {
+                    ClusterToolGroup(icon: $0.icon, label: $0.label.sanitizedForDisplay)
+                } : cluster.toolGroups,
+                keyPaths: cluster.keyPaths,
+                containsRunningWork: cluster.containsRunningWork,
+                containsFailure: cluster.containsFailure,
+                containsWarning: cluster.containsWarning,
+                shortNarration: cleanedText(cluster.shortNarration),
+                collapsedDisplay: cleanedDisplay(cluster.collapsedDisplay)
+            )
+        }
+        return AgentTranscriptGroupedHistorySummary(
+            hiddenToolCardCount: summary.hiddenToolCardCount,
+            hiddenAssistantCount: summary.hiddenAssistantCount,
+            hiddenProgressCount: summary.hiddenProgressCount,
+            hiddenNoteCount: summary.hiddenNoteCount,
+            toolSummary: cleanedTools,
+            collapsedDisplay: cleanedDisplay(summary.collapsedDisplay)
+        )
+    }
+
+    private static func needsCleaning(_ display: AgentTranscriptCollapsedSummaryDisplay?) -> Bool {
+        guard let display else { return false }
+        return display.title.utf8.contains(0) || display.detailText?.utf8.contains(0) == true ||
+            display.narrationText?.utf8.contains(0) == true || display.toolGroupText?.utf8.contains(0) == true
+    }
+
+    private static func cleanedText(_ text: String?) -> String? {
+        guard let text, text.utf8.contains(0) else { return text }
+        let clean = text.sanitizedForDisplay
+        return clean.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : clean
+    }
+
+    private static func cleanedDisplay(_ display: AgentTranscriptCollapsedSummaryDisplay?) -> AgentTranscriptCollapsedSummaryDisplay? {
+        guard let display, needsCleaning(display) else { return display }
+        return AgentTranscriptCollapsedSummaryDisplay(
+            title: cleanedText(display.title) ?? summaryTitle(for: nil, fallbackCount: display.count ?? 0),
+            count: display.count,
+            detailText: cleanedText(display.detailText),
+            narrationText: cleanedText(display.narrationText),
+            toolGroupText: cleanedText(display.toolGroupText),
+            status: display.status
+        )
+    }
+
     package static func summaryTitle(
         for summary: AgentTranscriptClusterSummary?,
         fallbackCount: Int,
