@@ -268,26 +268,49 @@ final class CodexExecAgentProviderTests: XCTestCase {
         await provider.dispose()
         let outcome = await consumer.result
         await fulfillment(of: [stopped, cleared], timeout: 10)
-        switch outcome {
-        case let .success(results):
-            XCTAssertTrue(results.isEmpty)
-        case let .failure(error):
-            switch error {
-            case let AIProviderError.invalidConfiguration(detail):
-                XCTAssertEqual(detail, "Codex Exec run cancelled.")
-            case let AIProviderError.apiError(source):
-                // The unchanged cancelled iterator may end before a termination event is delivered.
-                let error = try XCTUnwrap(source) as NSError
-                XCTAssertEqual(error.domain, "CodexCLI")
-                XCTAssertEqual(error.code, -999)
-                XCTAssertEqual(error.localizedDescription, "codex exec did not report a termination status.")
-            default:
-                XCTFail("Unexpected cancellation result: \(error)")
-            }
-        }
-        XCTAssertEqual(host.events.count(where: { $0 == "pid-start" }), 1)
-        XCTAssertEqual(host.events.count(where: { $0 == "pid-clear" }), 1)
+        XCTAssertTrue(try outcome.get().isEmpty)
+        XCTAssertEqual(host.events.count(where: { $0 == "tracking-start" }), 1)
+        XCTAssertEqual(host.startedPIDs.count, 1)
+        XCTAssertEqual(host.clearedPIDs, host.startedPIDs)
         XCTAssertEqual(host.events.count(where: { $0 == "tracking-stop" }), 1)
+    }
+
+    func testUncancelledExit143RemainsACLIError() async throws {
+        let host = try ExecHost(executable: script("exit 143\n"))
+        do {
+            _ = try await run(makeProvider(host))
+            XCTFail("An exit code by itself must not count as disposal")
+        } catch let AIProviderError.apiError(source) {
+            let error = try XCTUnwrap(source) as NSError
+            XCTAssertEqual(error.domain, "CodexCLI")
+            XCTAssertEqual(error.code, 143)
+            XCTAssertEqual(error.localizedDescription, "codex exec exited with status 143")
+        }
+        XCTAssertEqual(host.startedPIDs.count, 1)
+        XCTAssertEqual(host.clearedPIDs, host.startedPIDs)
+        XCTAssertEqual(host.events.count(where: { $0 == "tracking-stop" }), 1)
+    }
+
+    func testDisposeDuringPreparationDoesNotStartTrackingOrBindAProcess() async throws {
+        let gate = ExecFixtureGate()
+        let reached = expectation(description: "preparation paused before tracking")
+        let host = try ExecHost(executable: script("exit 143\n"), cacheGate: gate, cacheReached: reached)
+        let provider = makeProvider(host)
+        addTeardownBlock {
+            await gate.release()
+            await provider.dispose()
+        }
+        let consumer = Task { try await run(provider, releasing: gate) }
+        await fulfillment(of: [reached], timeout: 10)
+        let disposal = Task { await provider.dispose() }
+        // The outer stream closes on cancellation even while the cache read is suspended.
+        let outcome = await consumer.result
+        await gate.release()
+        await disposal.value
+        XCTAssertTrue(try outcome.get().isEmpty)
+        XCTAssertFalse(host.events.contains("tracking-start"))
+        XCTAssertFalse(host.events.contains("routing-initial"))
+        XCTAssertTrue(host.startedPIDs.isEmpty)
     }
 
     private func makeProvider(_ host: ExecHost) -> CodexExecAgentProvider {

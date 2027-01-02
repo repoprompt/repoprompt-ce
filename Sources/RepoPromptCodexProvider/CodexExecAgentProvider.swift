@@ -199,6 +199,7 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
                                 print("[DEBUG] CodexExec: Starting streamAgentMessage attempt \(attemptNumber) with runID: \(runID?.uuidString ?? "auto-generated"), model: \(selectedModelString ?? "default")")
                             }
 
+                            try Task.checkCancellation()
                             let context = try await self.prepare(runID: runID)
                             guard let runner = self.runner else {
                                 throw AIProviderError.invalidConfiguration(detail: "RepoPrompt could not initialize the Codex runtime.")
@@ -218,6 +219,7 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
 
                                 let serverEntries = self.host.serverEntries()
                                 let brokenServers = await self.host.brokenServers()
+                                try Task.checkCancellation()
                                 let command = Self.buildCodexExecArguments(
                                     selectedModelString: selectedModelString,
                                     serverEntries: serverEntries,
@@ -350,6 +352,11 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
                                             }
                                         }
                                     }
+
+                                    // Disposal can end iteration before the final event or deliver
+                                    // SIGTERM as an exit status. Only cancellation of this task
+                                    // distinguishes either case from an actual CLI failure.
+                                    try Task.checkCancellation()
 
                                     // If we saw completion but no explicit termination yet,
                                     // proactively stop the underlying process to finish quicker.
@@ -485,7 +492,11 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
                             if self.enableDebugLogging {
                                 print("[DEBUG] CodexExec: Task was cancelled")
                             }
-                            continuation.finish(throwing: AIProviderError.invalidConfiguration(detail: "Codex Exec run cancelled."))
+                            if Task.isCancelled {
+                                continuation.finish()
+                            } else {
+                                continuation.finish(throwing: AIProviderError.invalidConfiguration(detail: "Codex Exec run cancelled."))
+                            }
                             return
                         } catch {
                             if self.enableDebugLogging {
