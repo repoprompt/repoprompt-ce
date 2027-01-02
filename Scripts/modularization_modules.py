@@ -118,10 +118,14 @@ def check(root: Path, package: dict, catalog: dict) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=ROOT)
+    parser.add_argument('--package-dump', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = args.root.resolve()
     catalog = json.loads((root / CATALOG).read_text(encoding='utf-8'))
-    package = json.loads(subprocess.check_output(['swift', 'package', 'dump-package'], cwd=root, text=True))
+    if args.package_dump is not None:
+        package = json.loads(args.package_dump.read_text(encoding='utf-8'))
+    else:
+        package = json.loads(subprocess.check_output(['swift', 'package', 'dump-package'], cwd=root, text=True))
     errors = check(root, package, catalog)
     for error in errors:
         print(f'modules: {error}', file=sys.stderr)
